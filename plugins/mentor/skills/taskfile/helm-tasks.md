@@ -8,7 +8,7 @@
 - [Canonical Helm Taskfile.yaml](#canonical-helm-taskfileyaml)
 - [Kubescape configuration](#kubescape-configuration)
 
-Load this when the repo deploys Helm charts (a `deploy/charts/` directory exists). It extends the core conventions in `SKILL.md` with `template`, `lint`, and `audit` tasks following the `action:env` naming convention.
+Load this when the repo deploys Helm charts (a `deploy/charts/` directory exists). It extends the core conventions in `SKILL.md` with `template`, `lint`, and `audit` tasks qualified by environment (`template:dev`), per the `verb:qualifier` naming there.
 
 ## Core variables
 
@@ -17,8 +17,8 @@ Load this when the repo deploys Helm charts (a `deploy/charts/` directory exists
 | `CHART_NAME=foo` | Process only `deploy/charts/foo`, not all charts. |
 | `VARIANT=bar` | Append the third-axis overlay `<env>/bar.yaml` when it exists. Name the variable after the axis if that reads better in your repo (`CHAIN`, `REGION`, `TENANT`) — just keep it consistent with the ApplicationSet's variant key and the CI matrix. |
 
-These are `KEY=VALUE` variables, deliberately *not* extra `:` suffixes — the `action:env`
-suffix is reserved for the environment axis alone (see `SKILL.md`).
+These are `KEY=VALUE` variables, deliberately *not* a second `:` qualifier — a task takes one
+qualifier, and free-form dimensions are variables (see `SKILL.md`).
 
 ## Task naming
 
@@ -26,8 +26,8 @@ suffix is reserved for the environment axis alone (see `SKILL.md`).
 task template         # iterate all environments: dev → prod
 task template:dev     # dev only
 task template:prod    # prod only
-task lint             # lint for all environments
-task lint:dev         # dev only
+task lint:dev         # helm lint + kubeconform, dev only
+task lint:prod        # prod only (the repo's bare `lint` fans out to these and every other lint:*)
 task audit            # audit for all environments
 task audit:dev        # dev only
 ```
@@ -58,7 +58,14 @@ version: "3"
 
 vars:
   CHARTS_DIR: deploy/charts
+  ARGO_DIR: deploy/argo
   OUTPUT_DIR: .argo
+  # CRDs (ExternalSecret, ServiceMonitor, ApplicationSet, …) validate against the community
+  # catalog; kinds with no published schema are skipped rather than failed.
+  KUBECONFORM_FLAGS: >-
+    -strict -summary -ignore-missing-schemas
+    -schema-location default
+    -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{"{{"}}.Group{{"}}"}}/{{"{{"}}.ResourceKind{{"}}"}}_{{"{{"}}.ResourceAPIVersion{{"}}"}}.json'
   KUBESCAPE_FRAMEWORK: nsa
   KUBESCAPE_FAIL_THRESHOLD: high
 
@@ -204,7 +211,9 @@ tasks:
             "$CHART_PATH/{{.ENV}}/values.yaml" \
             "$CHART_PATH/{{.ENV}}/{{.VARIANT}}.yaml" \
           ; do
-            [ -f "$f" ] && VALUES_ARGS="$VALUES_ARGS -f $f"
+            # Explicit if: under set -e, Task's shell ends the script when a loop's last
+            # command fails — i.e. whenever the last (variant) file is absent.
+            if [ -f "$f" ]; then VALUES_ARGS="$VALUES_ARGS -f $f"; fi
           done
 
           # A missing env layer is tolerated (the ApplicationSet sets
@@ -216,6 +225,10 @@ tasks:
 
           helm lint $CHART_PATH $VALUES_ARGS
 
+          if [ "{{.MODE}}" = "lint" ]; then
+            helm template $chart $CHART_PATH $VALUES_ARGS | kubeconform {{.KUBECONFORM_FLAGS}}
+          fi
+
           if [ "{{.MODE}}" = "template" ]; then
             # helm creates the <chart>/ subdirectory itself, so point --output-dir at the
             # env directory. Passing .../$chart here would nest it twice.
@@ -224,6 +237,10 @@ tasks:
               --output-dir "{{.OUTPUT_DIR}}/{{.ENV}}"
           fi
         done
+        # The ApplicationSets are manifests too; validate them against the CRD catalog.
+        if [ "{{.MODE}}" = "lint" ] && [ -d {{.ARGO_DIR}} ]; then
+          kubeconform {{.KUBECONFORM_FLAGS}} {{.ARGO_DIR}}
+        fi
 
   clean:
     desc: Clean the .argo output directory

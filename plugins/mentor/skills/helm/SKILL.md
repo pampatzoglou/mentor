@@ -37,8 +37,10 @@ my-chart/
 │   ├── values.yaml          # dev env deltas
 │   └── <variant>.yaml       # optional — one per variant/chain/tenant
 ├── prod/
-│   ├── values.yaml
+│   ├── values.yaml          # requireDigest: true
 │   └── <variant>.yaml
+├── local/
+│   └── values.yaml          # skaffold/kind only — never referenced by ArgoCD
 ├── templates/
 │   ├── _helpers.tpl
 │   ├── deployment.yaml      # or cronjob.yaml, statefulset.yaml
@@ -53,7 +55,9 @@ my-chart/
 │   ├── servicemonitor.yaml  # or podmonitor.yaml — behind metrics.enabled
 │   ├── prometheusrule.yaml  # behind metrics.enabled
 │   ├── extra-manifests.yaml
-│   └── NOTES.txt
+│   ├── NOTES.txt
+│   └── tests/               # helm test pods — run by `task test:chart` on kind
+│       └── test-connection.yaml
 └── README.md
 ```
 
@@ -77,6 +81,7 @@ values.yaml → defaults/values.yaml → <env>/values.yaml → <env>/<variant>.y
 | `defaults/values.yaml` | Operational baseline: pull secrets, security context, pod labels, reloader annotation, common volumes. Anything true for every cluster deployment. |
 | `<env>/values.yaml` | Environment-specific deltas: hostnames, resource sizes, ExternalSecret names, monitoring opt-ins. |
 | `<env>/<variant>.yaml` | Variant-specific overrides: replica count, chain/tenant config, topic names, RPC endpoints. Set `replicaCount: 0` here to disable. |
+| `local/values.yaml` | The skaffold environment on kind: `pullPolicy: Never`, no pull secrets, laptop-sized resources. Takes the `<env>` slot locally (`skaffold` skill); ArgoCD never lists it. |
 
 **Mental test before adding a value:** true in two or more environments? → `defaults/`. Environment-specific? → `<env>/values.yaml`. Variant-specific? → `<env>/<variant>.yaml`. Copy-pasting the same value into both dev and prod is a signal to promote it to `defaults/`.
 
@@ -87,16 +92,21 @@ apiVersion: v2
 name: my-chart
 description: One-line description of what this deploys.
 type: application
-version: 0.1.0          # bump on every change — ArgoCD uses this for change detection
-appVersion: "1.0.0"     # tracks the actual application version — not the scaffold default
+version: 0.1.0          # bump on every change
+appVersion: "1.0.0"     # = the app's version; a parity check keeps them equal
 kubeVersion: ">=1.28.0"
 maintainers:
   - name: team-name
 ```
 
-Bump `version` on every change, even non-breaking ones. Both ArgoCD and Helm use it to detect that something changed.
+Bump `version` on every change, even non-breaking ones — it is how a packaged chart, `helm
+history` and a reader tell revisions apart. (ArgoCD syncing from git renders the chart at the
+revision and diffs manifests; it doesn't need the bump, but people do.)
 
-Set `appVersion` to the real application version. Don't leave the `helm create` default (`"1.16.0"`) — it's meaningless and misleading.
+Set `appVersion` to the real application version, and keep it there with a parity check against
+the app's manifest (`Cargo.toml`, `package.json`, …; `taskfile`, *Parity checks*): it is the
+default image tag, so a stale one points at the wrong release. Never the `helm create` default
+(`"1.16.0"`).
 
 Ensure `name` matches the chart directory name. A mismatch breaks ArgoCD and confuses everyone.
 
@@ -115,8 +125,9 @@ replicaCount: 1
 
 image:
   repository: ""
-  tag: ""                # pin to tag or digest; never 'latest'
-  digest: ""             # optional — sha256 digest for immutable deploys
+  tag: ""                # defaults to appVersion; CI writes the short commit sha
+  digest: ""             # sha256:… — wins over the tag when set
+  requireDigest: false   # true in prod/values.yaml: no digest, no render
   pullPolicy: IfNotPresent
 
 # -- Database connection and credentials.
@@ -185,7 +196,7 @@ Each top-level resource block maps 1:1 to a credential source:
 
 | Mode | Activated by | What renders |
 |---|---|---|
-| Chart-internal | `database.vault.enable: false` + `externalSecret.enable: false` | Secret with inline `user`/`password` values |
+| Chart-internal | `database.vault.enable: false` + `externalSecret.enable: false` | Secret with inline `username`/`password` values |
 | External reference | `database.vault.enable: false` + `externalSecret.enable: true` | Nothing — references a pre-existing Secret by name |
 | Vault dynamic | `database.vault.enable: true` + `vault.path` set | VaultDynamicSecret + ExternalSecret |
 
@@ -353,6 +364,8 @@ Jobs and CronJobs get `componentLabels` only — they generate their own control
 selector and overriding it is unsupported. Full rules and rationale in `patterns.md`,
 *Component label — required on every workload*.
 
+The `image` helper (digest over tag, `requireDigest` for prod) is in `patterns.md`, *Image construction*.
+
 Add a `serviceAccountName` helper when the chart creates a ServiceAccount:
 
 ```gotmpl
@@ -436,6 +449,10 @@ Things to look for in rendered output:
 - CRDs render before the resources that depend on them
 - Chart renders cleanly with just `values.yaml` (no overlays) for local kind use
 
+## Helm tests
+
+`templates/tests/` holds `helm test` pods run against the local kind release — `patterns.md`, *Helm tests*.
+
 ## NOTES.txt and .helmignore
 
 Add a short `NOTES.txt` with the kubectl commands an operator needs right after deploy, and a
@@ -446,6 +463,9 @@ package. Templates for both are in [chart-files.md](chart-files.md).
 
 - [ ] Chart renders cleanly with `helm template` or `task template:dev`
 - [ ] Chart renders and deploys on local kind with just `values.yaml` (no overlays needed)
+- [ ] `local/values.yaml` exists for the skaffold loop; `prod/values.yaml` sets `image.requireDigest: true`
+- [ ] Images resolve through the `image` helper (digest wins over tag)
+- [ ] `templates/tests/` has at least a connectivity test
 - [ ] `Chart.yaml` version bumped; `appVersion` reflects real application version; `name` matches directory
 - [ ] Values grouped by resource boundary — each block maps to one Secret / one set of env vars
 - [ ] Every knob has a default; recommended production shapes are commented out

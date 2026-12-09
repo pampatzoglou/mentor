@@ -1,167 +1,190 @@
 ---
 name: skaffold
-description: 'Skaffold + kind for the local development inner loop: image sideloading to kind without a registry, the canonical skaffold.yaml, devbox cluster scripts, and when skaffold is and isn''t the right tool. Use when adding or editing skaffold.yaml, setting up a local kind cluster, getting images into kind, or choosing between skaffold and docker-compose for local dev. Triggers on skaffold, kind, "skaffold dev", "local cluster", "inner loop".'
+description: 'Skaffold + kind for the local development inner loop: image sideloading to kind without a registry, the canonical skaffold.yaml with the Helm deployer and a skaffold-only local/values.yaml overlay, a pinned kube context, per-module configs aggregated with requires in monorepos, and when skaffold is and isn''t the right tool. Use when adding or editing skaffold.yaml, setting up a local kind cluster, getting images into kind, or choosing between skaffold and docker-compose for local dev. Triggers on skaffold, kind, "skaffold dev", "local cluster", "inner loop".'
 license: Apache-2.0
 metadata:
-  requires: devbox helm
+  requires: taskfile helm
 ---
 
 # Skaffold (local dev with kind)
 
 ## Load first
 
-Before starting, load these skills:
+- `taskfile` — the local-loop tasks that drive skaffold (`deploy:kind`, `watch:kind`,
+  `stop:kind`, `delete:kind`), the idempotent cluster creation and the kind-context guard
+- `helm` — chart layout and values layering that `valuesFiles` must follow
 
-- `devbox` — tool pinning, `.envrc`, cluster lifecycle scripts (`cluster:up`, `cluster:reset`)
-- `helm` — chart structure and values layering that `valuesFiles` must match exactly
-
-Skaffold provides the inner dev loop: edit → rebuild → kind picks up the new image → pod rolls. It targets a local `kind` cluster only. All other environments go through ArgoCD off committed manifests.
+Skaffold is the inner loop against a real chart: edit → rebuild → sideload into kind → the pod
+rolls. It targets the local kind cluster only. Every other environment goes through ArgoCD off
+committed manifests.
 
 ## Mental model
 
 ```
 developer machine
-├── kind cluster   (local k8s, managed via devbox scripts)
-└── docker daemon  (shared with kind for image sideloading)
+├── kind cluster  'kind-<name>'  created by a task, config in deploy/local/
+└── docker daemon               shared with kind for sideloading
 ```
 
-Loop:
-1. Build image locally with docker
-2. **Sideload** into kind (`kind load docker-image`) — no registry push, no round-trip
-3. Render Helm chart with dev values
-4. Apply rendered manifests to kind cluster
-5. Watch source for changes → repeat
-
-## Prerequisites
-
-Use the Kubernetes tooling package list and cluster lifecycle scripts from the `devbox` skill — it includes `skaffold`, `kind`, `helm`, `kubectl`, and the `cluster:up` / `cluster:down` / `cluster:reset` scripts. Don't duplicate the package list here.
-
-Each developer runs `devbox run cluster:up` once. The cluster persists between sessions until explicitly deleted.
+1. Build the `develop` image locally
+2. **Sideload** it into kind — no registry push
+3. Install the chart as a Helm release with `values.yaml → defaults/ → local/`
+4. Watch sources, sync or rebuild, repeat
 
 ## Canonical skaffold.yaml
 
 ```yaml
-apiVersion: skaffold/v4beta11
+# Run via `task watch:kind` / `task deploy:kind`; standalone `skaffold dev` works too.
+# Keep deploy.kubeContext: skaffold must never deploy to the current kubectl context.
+apiVersion: skaffold/v4beta13
 kind: Config
 metadata:
   name: my-service
 
 build:
   local:
-    push: false           # sideload to kind, never push to a registry
+    push: false               # sideload to kind, never push
     useBuildkit: true
   artifacts:
-    - image: my-service   # bare local name — no registry prefix needed for kind
+    - image: my-service       # bare local name
       context: .
       docker:
         dockerfile: Dockerfile
-        target: develop   # REQUIRED — see "Build the develop stage" below
+        target: develop       # REQUIRED — see below
       sync:
-        manual: []        # add infer patterns here for hot-reload without full rebuild
+        manual:               # file sync instead of a rebuild for source edits
+          - src: "src/**/*.ts"
+            dest: .
 
-manifests:
+deploy:
+  kubeContext: kind-my-service
+  # Helm deployer, not render + kubectl: a real release, so `helm test` and `helm list` work.
   helm:
     releases:
       - name: my-service
         chartPath: deploy/charts/my-service
+        namespace: my-service
+        createNamespace: true
+        skipTests: true       # task test:chart runs them explicitly
         valuesFiles:
           - deploy/charts/my-service/values.yaml
           - deploy/charts/my-service/defaults/values.yaml
-          - deploy/charts/my-service/dev/values.yaml
+          - deploy/charts/my-service/local/values.yaml
         setValueTemplates:
-          image.repository: '{{.IMAGE_REPO_my_service}}'
-          image.tag: '{{.IMAGE_TAG_my_service}}'
+          image.repository: "{{.IMAGE_REPO_my_service}}"
+          image.tag: "{{.IMAGE_TAG_my_service}}"
 
-deploy:
-  kubeContext: kind-dev   # fail fast if pointed at the wrong cluster
+portForward:
+  - resourceType: service
+    resourceName: my-service
+    namespace: my-service
+    port: 8080
+    localPort: 8080
 ```
+
+Run it with `--port-forward=user` so only these forwards open, not one per container port.
+
+## The `local/` overlay
+
+`<chart>/local/values.yaml` is the **skaffold-only** environment. ArgoCD never lists it, and
+`dev/values.yaml` stays exactly what the dev cluster gets. It holds what only a laptop needs:
+
+```yaml
+image:
+  pullPolicy: Never           # the sideloaded image or nothing — never a registry pull
+imagePullSecrets: []          # no registry credentials on kind
+resources: {}                 # or small requests that fit a laptop
+replicaCount: 1
+```
+
+Credentials on kind use the chart-internal or a locally generated Secret (`secrets` skill);
+anything that needs the platform (ExternalSecret, Vault) stays off here.
 
 ## Build the develop stage
 
-`target: develop` is not optional. Omitting it makes Docker build the **last** stage in the
-Dockerfile — which the `dockerfile` skill defines as `production`: distroless, no shell, no
-hot-reload daemon, read-only rootfs. Skaffold will happily sideload it and the pod will run,
-so the failure is quiet: you get an inner loop that never reloads, and `skaffold dev`'s file
-sync has nothing to sync into.
-
-The `develop` stage exists precisely for this and for `docker-compose` — both consume the
-same stage, so the image is identical across the two local loops.
+`target: develop` is not optional. Without it Docker builds the **last** stage, which the
+`dockerfile` skill defines as `production`: distroless, no shell, no reload daemon. Skaffold
+sideloads it and the pod runs, so the failure is quiet — edits never appear, and file sync has
+nothing to sync into.
 
 | Symptom | Cause |
 |---|---|
 | Edits don't appear without a full rebuild | `target: develop` missing — you're running `production` |
 | `exec: "sh": executable file not found` on `skaffold debug` | Same — distroless has no shell |
+| `ErrImageNeverPull` | The image wasn't sideloaded: wrong context, or the artifact name doesn't match `image.repository` |
 
-## Image naming for kind
+## Context safety
 
-Use a bare local name (`my-service`, no registry prefix). In `dev/values.yaml`, override image settings so kind serves the sideloaded image:
+Two independent guards, because a mistake here deploys to a platform cluster:
+
+1. `deploy.kubeContext: kind-<cluster>` in every config.
+2. The tasks pass `--kube-context` and refuse any context that isn't the local kind cluster with
+   a localhost API server (`taskfile`, *Local inner loop*).
+
+## Monorepos
+
+One config per module next to its source (`services/<svc>/skaffold.yaml`, paths relative to it;
+a `chart` symlink to `deploy/charts/<svc>` keeps them short), aggregated at the root:
 
 ```yaml
-image:
-  repository: my-service    # matches the artifact image name above
-  pullPolicy: IfNotPresent  # use what's sideloaded — don't pull
-imagePullSecrets: []        # disable registry pull secrets from defaults/
+apiVersion: skaffold/v4beta13
+kind: Config
+metadata:
+  name: my-platform
+requires:
+  - path: services/order-service
+  - path: services/payment-service
 ```
 
-## Common usage
+Each module keeps its `metadata.name`, so `skaffold dev -m payment-service` (or
+`task watch:payment`) selects one. Shared local infrastructure (an operator, a database, a mesh)
+is **not** a skaffold module: it is a local umbrella chart under `deploy/local/charts/`,
+installed once by a task before the workloads.
+
+## Usage
+
+Through tasks (`taskfile`); the raw commands they wrap:
 
 ```bash
-skaffold dev      # build + deploy + watch + tail logs (primary inner loop)
-skaffold run      # one-shot build + deploy without watching
-skaffold render   # render manifests skaffold would apply, without applying
-skaffold delete   # tear down what skaffold deployed
+skaffold dev --kube-context kind-<c> --port-forward=user        # watch:kind
+skaffold run --kube-context kind-<c> --status-check=true        # deploy:kind
+skaffold run --kube-context kind-<c> --port-forward=user --tail # run:kind
+skaffold delete --kube-context kind-<c>                         # stop:kind
+skaffold render                                                 # what it would apply
 ```
 
-## Behavior notes
+## Behaviour notes
 
-- **Values ordering must match `task template:<env>`** — if `task template:dev` works but `skaffold dev` doesn't, check that `valuesFiles` are in the same order with the same files.
-- **Sideloading takes a few seconds per rebuild.** Use multi-stage Dockerfiles and `sync.infer` for source-only changes that don't need a full rebuild.
-- **Skaffold doesn't know about ArgoCD.** Resources placed in the kind cluster are unrelated to what ArgoCD reconciles — keep the kind cluster in separate namespaces.
-- **Profiles are for local dev variations** (overlay selection, debug builds), not for targeting different clusters.
+- **Layering must match `task template:<env>`** apart from the env layer (`local/` here,
+  `<env>/` in ArgoCD). If `task template:dev` works and `skaffold dev` doesn't, diff the
+  `valuesFiles`.
+- **Profiles are for local variations** (a variant overlay, a debug build), never for targeting
+  another cluster:
 
-## Chart-specific configuration
-
-### dev/values.yaml overrides for kind
-
-```yaml
-image:
-  repository: my-service    # bare local name, matches the skaffold artifact name
-  pullPolicy: IfNotPresent  # use what's sideloaded — don't pull from registry
-imagePullSecrets: []        # disable registry pull secrets set in defaults/values.yaml
-```
-
-### Third-axis overlay profiles (optional)
-
-For charts with a third-axis overlay (chain, region, tenant), add a Skaffold profile that appends the overlay values file:
-
-```yaml
-profiles:
-  - name: <overlay-value>
-    patches:
-      - op: add
-        path: /manifests/helm/releases/0/valuesFiles/-
-        value: deploy/charts/my-service/dev/<overlay-value>.yaml
-```
-
-Activate with `skaffold dev -p <overlay-value>`. Profiles are local dev variations only — never use them to target real clusters.
+  ```yaml
+  profiles:
+    - name: <variant>
+      patches:
+        - op: add
+          path: /deploy/helm/releases/0/valuesFiles/-
+          value: deploy/charts/my-service/local/<variant>.yaml
+  ```
 
 ## When skaffold isn't the right tool
 
 | Goal | Use instead |
 |---|---|
-| Render manifests for a PR check | `task template:<env>` |
-| Test against the real dev/staging cluster | Push branch, let ArgoCD sync |
-| Run unit or integration tests | `task test` via language test runner |
-| Deploy to any cluster ArgoCD manages | Commit + ArgoCD sync |
+| Render manifests for review or a PR check | `task template:<env>` |
+| Run one service and a database, no chart | `docker-compose` (`run:compose`, `watch:compose`) |
+| Test against the real dev cluster | Merge to `main`; ArgoCD syncs dev |
+| Unit tests | `task test:unit` |
 
 ## Companion skills — offer after completing
 
-When skaffold setup is done, check the repo and offer whichever of these are missing or incomplete:
-
 | Skill | Offer when |
 |-------|-----------|
-| `helm` | No Helm chart exists alongside the skaffold config |
-| `devbox` | No `devbox.json` in the repo root |
-| `document` | No `docs/ARCHITECTURE.md` or README doesn't describe the local dev loop |
+| `helm` | No chart, or the chart has no `local/values.yaml` |
+| `taskfile` | No `deploy:kind` / `watch:kind` tasks, or no kind-context guard |
+| `document` | README doesn't describe the local loop |
 
 Ask as a single grouped question — not mid-task, not separately for each.

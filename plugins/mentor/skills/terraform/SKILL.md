@@ -14,8 +14,8 @@ A skill for writing, structuring, and operating Terraform projects. The skill is
 
 Before starting any task, load these skills — they define conventions this skill builds on:
 
-- `devbox` — tool version pinning, `.envrc` setup, `devbox run` in CI
-- `taskfile` — `action:env` naming (`plan:dev`, not `dev:plan`), standard task set, `prompt:` guards
+- `devbox` — tool versions (`devbox.lock`), `.envrc`; CI installs the same versions via `setup-tools`, not devbox
+- `taskfile` — `verb:qualifier` naming (`plan:dev`, not `dev:plan`), standard task set, `prompt:` guards
 
 Also load `github-actions` when the task involves CI/CD setup, and `document` when the task involves README or ARCHITECTURE.md.
 
@@ -51,7 +51,7 @@ This boundary applies even when the user has connected credentials, even when th
 ## Core principles (apply to every Terraform task)
 
 1. **All commands go through `task`, never raw `terraform`.** This enforces fmt → validate → lint → plan → apply ordering and works identically locally and in CI.
-2. **Tool versions live in `devbox.json`.** No "works on my machine."
+2. **Tool versions live in `devbox.lock`** (`devbox.json` lists `@latest`). No "works on my machine."
 3. **Documentation is mandatory, not optional.** Every project has `docs/ARCHITECTURE.md` with embedded Mermaid diagrams; every module has its own `README.md`.
 4. **State is remote, locked, encrypted, and separated per environment.**
 5. **Secrets flow through a secrets backend, never through Terraform state as the source of truth.** Vault and AWS Secrets Manager are the supported backends. Generated secrets are persisted back to the backend in the same module. Consumers read from the backend, never from `terraform output`. See **Secrets** below.
@@ -274,7 +274,7 @@ output "db_secret_arn" {
 
 **Rotation is a backend concern, not a Terraform run.** Wire up the backend's native rotation (Secrets Manager rotation Lambda, Vault TTLs). Don't build rotation as "re-run `apply` to regenerate" — that couples credential lifetime to your deploy cadence.
 
-**Local dev reads the same paths.** Developer shells pull from the same Vault paths the workload reads in-cluster (see the `devbox` skill's `init_hook` and the `helm` skill's credential blocks), so dev and prod resolve identical keys.
+**Local dev reads the same paths.** `task pull:secrets` reads the same Vault paths the workload reads in-cluster (`secrets` skill), so dev and prod resolve identical keys.
 
 ## Asset files (copy these into the user's project)
 
@@ -283,7 +283,7 @@ live config for the skill directory. Rename on copy:
 
 | Asset | Copy to | Purpose |
 |---|---|---|
-| `assets/devbox.json` | `devbox.json` | pinned tool versions |
+| `assets/devbox.json` | `devbox.json` | tool list; `devbox install` writes `devbox.lock` — commit both |
 | `assets/Taskfile.yml` | `Taskfile.yml` | full standard task set |
 | `assets/gitignore` | `.gitignore` | covers Terraform, audit, and plan artifacts |
 | `assets/pre-commit-config.yaml` | `.pre-commit-config.yaml` | pre-commit hooks |
@@ -293,29 +293,15 @@ live config for the skill directory. Rename on copy:
 
 When scaffolding, copy the assets verbatim and fill in the project-specific bits (project name, providers, regions). Don't rewrite them from scratch. For `README.md`, `docs/ARCHITECTURE.md`, and `modules/*/README.md`, the `document` skill owns the structure — see **Documentation** above for the Terraform-specific sections to add.
 
-## Observability
+## Out of scope here
 
-When provisioning or reviewing infrastructure, apply these principles:
+Terraform provisions what these need; it doesn't own their design:
 
-- **Metrics**: Prometheus + Grafana. Four Golden Signals for services (Latency, Traffic, Errors, Saturation); USE method for infrastructure (Utilization, Saturation, Errors).
-- **Logs**: structured JSON to stdout/stderr; centralized aggregation (Loki, ELK, CloudWatch); correlation IDs for cross-service tracing.
-- **Traces**: distributed tracing (Jaeger, Tempo, X-Ray) for multi-service flows.
-- **Alerts**: alert on symptoms (user-impacting conditions), not causes. Every alert needs a runbook. Page only for user-impacting events.
-
-## Disaster recovery
-
-- Automated backups with **tested** restore procedures. Untested backups aren't backups. Document RPO and RTO.
-- Multi-AZ (or multi-region) for production stateful resources — provision this in Terraform, not as an afterthought.
-- Failover procedures written, rehearsed, and linked from runbooks.
-- Add `lifecycle { prevent_destroy = true }` on stateful production resources to guard against accidental `terraform destroy`.
-
-## Cost
-
-- Right-size resources from actual utilization metrics, not initial guesses.
-- Auto-scaling for variable workloads; reserved/committed capacity for predictable baseline.
-- Spot/preemptible instances for fault-tolerant batch workloads.
-- Tag every resource for cost allocation by team, service, and environment — enforce via Terraform variable + `default_tags`.
-- Regular cost reviews — cloud spend drifts silently without them.
+| Topic | Owner |
+|---|---|
+| Dashboards, alerts, SLOs | the `sre` persona; dashboards as code in the service repo |
+| Backup/restore, failover, RPO/RTO | the `sre` and `cloud` personas. Terraform's part: Multi-AZ for prod stateful resources, and `lifecycle { prevent_destroy = true }` on them |
+| Cost allocation tags | `tagging` (via `default_tags`) |
 
 ## Companion skills — offer after completing
 

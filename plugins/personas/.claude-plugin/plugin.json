@@ -1,6 +1,6 @@
 {
   "name": "personas",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Slash commands that adopt an engineering persona (SRE, architect, DBA, ...).",
   "author": {
     "name": "Pantelis Ampatzoglou",

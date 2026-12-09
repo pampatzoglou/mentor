@@ -8,14 +8,14 @@ metadata:
 
 # Generate CI Workflows
 
-Generate appropriate CI workflows for the current project through an interactive conversation. This prompt analyzes your entire repository, presents findings, asks about workflow preferences, and generates workflows based on your confirmed choices.
+Generate appropriate CI workflows for the current project through an interactive conversation. This skill analyzes the repository, presents findings, asks about workflow preferences, and generates workflows based on your confirmed choices.
 
 ## Load first
 
 Before generating any workflow, load these skills:
 
 - `github-actions` — core pattern (checkout + `setup-tools` + `task X`), SHA pinning, security hardening, OIDC, matrix conventions
-- `taskfile` — `action:env` naming and standard task set the workflow will call
+- `taskfile` — `verb:qualifier` naming and standard task set the workflow will call
 - `devbox` — the declared tool versions CI must match (CI itself does not run devbox)
 
 ## Instructions
@@ -78,15 +78,8 @@ I didn't find automation for [operation]. Would you like me to:
 
 Secrets are only accessible from the org/owner that has them configured. Fork PRs cannot access base repo secrets.
 
-Use conditional to skip steps when secrets unavailable:
-
-```yaml
-- name: Run integration tests
-  if: secrets.API_KEY != ''
-  run: npm run test:integration
-  env:
-    API_KEY: ${{ secrets.API_KEY }}
-```
+Skip secret-dependent steps on forks by mapping the check to an env var — the `secrets` context
+is not available in `if:` (pattern in `github-actions`, *Secrets and fork PRs*).
 
 When the generated workflow requires secrets, document them clearly:
 
@@ -111,7 +104,7 @@ Show the `gh secret set` commands as guidance, but do NOT execute them.
 |----------|-------------|
 | **Minimal permissions** | Use `permissions:` block, grant only what's needed |
 | **OIDC over long-lived tokens** | For cloud providers, prefer OIDC federation |
-| **Pin action versions** | Use SHA or version tags, never `@latest` |
+| **Pin actions to a commit SHA** | Every `uses:`, version in a trailing comment — `github-actions` owns the rule |
 | **Disable credential persistence** | Use `persist-credentials: false` on `actions/checkout` |
 | **Prevent script injection** | Never interpolate untrusted inputs (branch names, PR titles) directly into `run:` commands |
 | **Avoid `pull_request_target`** | This trigger has access to secrets but can checkout fork code - dangerous combination |
@@ -198,7 +191,7 @@ Check for existing CI configuration. If found:
 
 - Check for Dockerfile and container configuration
 - Search for registry references in existing CI, automation, or docs
-- If no Dockerfile but project could benefit from containerization, suggest using `/dockerfile` prompt
+- If no Dockerfile but project could benefit from containerization, offer the `dockerfile` skill
 
 #### 1.5 Branching and Release Strategy
 
@@ -228,8 +221,9 @@ Identify how the application is deployed:
 - Manual deployment
 - External system
 
-**For GitOps**:
-- CI must NOT deploy directly - it updates manifests, GitOps controller syncs
+**For GitOps** (the default — `github-actions/delivery.md`):
+- CI must NOT deploy directly - it builds the image and edits values/ApplicationSet in git; the GitOps controller syncs
+- Default topology: charts and ApplicationSet in this repo, dev tracks `main`, prod pinned to a commit; promotion lands as a bot commit or a PR — ask which
 - Determine if GitOps resources (ArgoCD Application, Flux Kustomization) exist
 - If not, may need to create them (same repo or separate cluster-config repo)
 - Determine where manifests live for image tag updates
@@ -238,7 +232,7 @@ If unclear, ask user during Step 2.
 
 #### 1.9 Tool Manager Detection
 
-Check for existing tool/environment managers (DevBox, mise, asdf, etc.). If found, use them automatically. If none, will ask user during interactive Q&A.
+Check for a tool manager (devbox, mise, asdf). CI does not run it: the `setup-tools` composite action installs the exact versions it locked (`devbox.lock` → `task lint:versions`). If none exists, offer the `devbox` skill.
 
 ### Step 2: Present Findings for Confirmation
 
@@ -276,6 +270,8 @@ Common choices include:
 - **Container Registry**: Where to push images? (if containerized)
 - **Tooling**: which tools does the pipeline need installed, and are their versions already declared in `devbox.json`?
 - **Deployment Strategy**: GitOps, direct, or manual? (if deployed)
+- **Image tag scheme** (if GitOps): short sha + digest (default) or a moving `:main` for dev — `github-actions/delivery.md`
+- **Promotion mode** (if GitOps): bot commit to `main` or a PR per promotion
 
 Ask clarifying questions as needed:
 - If branching strategy unclear: "Do you use feature branches with pull requests, or push directly to main?"

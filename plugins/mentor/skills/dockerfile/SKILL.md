@@ -377,9 +377,10 @@ everywhere: `tmpfs`/named volume plus `read_only: true` in compose, `emptyDir`/P
 
 ## Step 3: write the .dockerignore
 
-The `.dockerignore` serves speed (keep large generated dirs out of the context) and security
-(keep secrets out even by accident). Read [dockerignore.md](dockerignore.md) for the section menu;
-emit only the sections that apply to this project.
+Always write one, at the root of the build context — in a monorepo that is the service's
+directory (`services/<svc>/.dockerignore`), never one file at the repo root. It serves speed and
+security. Read [dockerignore.md](dockerignore.md) for placement, matching rules and the section
+menu; emit only the sections that apply to this service.
 
 ---
 
@@ -459,9 +460,10 @@ Worked narrations for a new Dockerfile and for improving an existing one are in
 
 ### .dockerignore checklist
 
-- [ ] Excludes `.env`, `secrets/`, and all other local credential material
+- [ ] Exists, at the build-context root — per service in a monorepo
+- [ ] Excludes `.env`, `secrets/`, and all other local credential material, with `**/` for any depth
 - [ ] Excludes large generated directories (`node_modules`, `target/`, `dist/`, etc.)
-- [ ] Excludes local dev tooling (`devbox.json`, `Taskfile.yaml`, `skaffold.yaml`, `docker-compose*.yaml`)
+- [ ] Excludes local dev tooling (`Taskfile.yaml`, `skaffold.yaml`, `compose.yaml`, the `chart` symlink)
 - [ ] Does not exclude directories the Dockerfile never copies
 - [ ] Scoped to this project's language(s) — the template in this skill is a multi-language menu, not the file to emit
 - [ ] Roughly under 40 lines once scoped; longer is fine if the project genuinely spans several runtimes

@@ -43,7 +43,7 @@ The guiding principles are the platform's:
 | Workloads & delivery | `helm`, `kubernetes`, `argo-applicationset`, `dockerfile`, `docker-compose`, `skaffold` |
 | CI & dev environment | `ci`, `github-actions`, `taskfile`, `devbox` |
 | Repo lifecycle | `bootstrap`, `housekeeping`, `tidy`, `prune`, `document`, `git` |
-| Design & review | `architecture`, `platform-review`, `debugging` |
+| Design & review | `architecture`, `platform-review` |
 
 Entry points: `bootstrap` scaffolds a new repo, `housekeeping` brings an existing one up to the
 conventions, and `platform-review` reviews a change by dispatching to the skills it touches.
