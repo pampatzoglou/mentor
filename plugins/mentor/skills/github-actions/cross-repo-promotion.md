@@ -19,7 +19,7 @@ There are two supported GitOps layouts, and a repo must use exactly one:
 
 | Topology | Where ArgoCD looks | Use this file? |
 |---|---|---|
-| **Same-repo** — `main` holds source, a `deploy` branch holds CI-updated values | `deploy/argo/` + `deploy/charts/` in the service repo, `targetRevision: deploy` | No. Have CI commit the tag bump to the `deploy` branch of this repo; see the `argo-applicationset` skill's `targetRevision` section |
+| **Same-repo** (default) — dev tracks `main`, prod is pinned to a commit in the ApplicationSet | `deploy/argo/` + `deploy/charts/` in the service repo | No — see `delivery.md` |
 | **Separate GitOps repo** — this file | `deploy/charts/` in the GitOps repo; ApplicationSets still in the service repo's `deploy/argo/` | Yes |
 
 Running both means two sources of truth for the same charts and a permanent sync fight. Confirm which one the repo uses before wiring anything — the `ci` skill asks this during analysis.

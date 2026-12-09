@@ -1,12 +1,12 @@
 ---
 name: git
-description: 'Git workflow helper — Conventional Commit messages and PR overview descriptions. For commits it analyses the staged diff, picks type and scope, and presents a pre-filled git commit command to confirm; for PRs it writes a concise overview (not a changelog) from the branch diff. Use when the user asks for a commit message, to commit staged changes, or to write or update a pull request description. Triggers on "commit", "commit message", "PR description", "open a PR", conventional commits.'
+description: 'Git workflow helper — Conventional Commit messages, PR overview descriptions, and the .gitignore layout (always present, self-contained, one per service in a monorepo). For commits it analyses the staged diff, picks type and scope, and presents a pre-filled git commit command to confirm; for PRs it writes a concise overview (not a changelog) from the branch diff. Use when the user asks for a commit message, to commit staged changes, to write or update a pull request description, or to add or fix a .gitignore. Triggers on "commit", "commit message", "PR description", "open a PR", conventional commits, .gitignore.'
 license: Apache-2.0
 ---
 
 # Git Helper
 
-Two modes: **commit** (default) and **pr**. Both start by reading the actual diff — never guess from filenames alone.
+Two modes: **commit** (default) and **pr**. Both start by reading the actual diff — never guess from filenames alone. The `.gitignore` convention every repo follows is at the end.
 
 ---
 
@@ -162,6 +162,41 @@ Show the description as a markdown block. Ask: **"Use this description? (yes / e
 If the user asks for a changelog instead, switch to a `## vX.Y.Z — YYYY-MM-DD` format listing user-facing changes grouped by type.
 
 ---
+
+## .gitignore
+
+Every repo has one, and every service in a monorepo has its own. Commit them.
+
+**Placement — ignore rules live next to what they ignore:**
+
+| File | Holds |
+|---|---|
+| `/.gitignore` | Repo-wide only: editor/OS files, tool state and generated output of root-level tooling (`.devbox/`, `.argo/`, `secrets/`, `.kube/`, `.task/checksum`, packaged chart dependencies) |
+| `services/<svc>/.gitignore` | That service's language: build output, dependency dirs, caches, local env files, lockfile negations |
+| Single-service repo | One root `.gitignore` with both parts, in that order |
+
+A root file that lists every language of every service grows with each service, and nobody can
+tell which line still matters. A service's file goes away with the service.
+
+**Rules:**
+
+- **Self-contained.** Don't rely on a global `core.excludesFile` — CI runners, containers and the
+  next developer don't have yours. Repeat the editor/OS block in each file.
+- **Header comment** saying what the file covers and what it leaves to others: `# Local-only files
+  for this service. What the image build excludes is .dockerignore's job.`
+- **Comments on their own line.** git has no trailing comments: `build/  # output` ignores a
+  path literally named `build/  # output`.
+- **Negate what must stay committed**, with the reason: lockfiles a reproducible install needs
+  (`!package-lock.json`, `!Cargo.lock` for binaries), a build wrapper that is source
+  (`!gradle/wrapper/gradle-wrapper.jar`), example env files (`!.env.example`).
+- **Local secrets always:** `.env`, `.env.*`, `*.pem`, `*.key` in every service file; `secrets/`
+  in the root one.
+- **Anchor with a leading `/`** only for a root-only path; unanchored patterns match at any depth,
+  which is usually what's wanted.
+- Check a doubt with `git check-ignore -v <path>` — it prints the file and line that matched.
+
+`.gitignore` is not `.dockerignore`: one keeps files out of git, the other out of the image's
+build context (`dockerfile` skill). Keep them separate rather than generating one from the other.
 
 ## Tips
 

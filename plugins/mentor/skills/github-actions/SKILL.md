@@ -1,6 +1,6 @@
 ---
 name: github-actions
-description: 'GitHub Actions CI that delegates all job logic to Taskfile tasks: the checkout + setup-tools + task pattern, the reusable setup-tools composite action and its version parity with devbox.json, SHA pinning, security hardening, OIDC auth, matrix strategies, environment protection, and the PR / merge / release workflow split. Use when editing files under .github/workflows/ or .github/actions/, pinning actions by SHA, setting permissions, wiring OIDC to a cloud, or adding a matrix or environment gate. For generating a repo''s CI from scratch use the ci skill.'
+description: 'GitHub Actions CI that delegates all job logic to Taskfile tasks: the checkout + setup-tools + task pattern, the reusable setup-tools composite action and its exact version parity with devbox.lock, SHA pinning, security hardening, OIDC auth, matrix strategies, environment protection, and the audit / default / production workflow set that builds sha-tagged, digest-pinned images and promotes them through GitOps. Use when editing files under .github/workflows/ or .github/actions/, pinning actions by SHA, setting permissions, wiring OIDC to a cloud, or adding a matrix or environment gate. For generating a repo''s CI from scratch use the ci skill.'
 license: Apache-2.0
 ---
 
@@ -29,8 +29,8 @@ third-party action in every job's critical path, and an opaque failure mode (`ta
 not found` meaning "the Nix install failed"). Install tools with their own pinned setup
 actions instead.
 
-What devbox is still authoritative for: **the version numbers**. `devbox.json` declares the
-toolchain; CI installs the same versions through different means. That parity is an obligation,
+What devbox is still authoritative for: **the version numbers**. `devbox.lock` resolved the
+toolchain; CI installs exactly those versions through different means. That parity is an obligation,
 not a nicety — see **Keeping CI and devbox in sync** below. If they drift, a chart renders one
 way on a laptop and another way in CI, and you find out from a failed deploy.
 
@@ -44,11 +44,11 @@ Installing tools inline in every job means the same pinned SHA and version paste
 places, which drifts the moment one gets bumped. Put it in one composite action with a toggle
 per tool, so each job asks for exactly what it needs.
 
-`.github/actions/setup-tools/action.yml`:
+`.github/actions/setup-tools/action.yaml`:
 
 ```yaml
 name: Setup tools
-description: Install the pinned toolchain. Versions must match devbox.json — see the github-actions skill.
+description: Install the pinned toolchain for one job. Versions must equal devbox.lock — `task lint:versions`.
 
 inputs:
   task:        { description: Install go-task,     default: "true" }
@@ -57,6 +57,8 @@ inputs:
   kubeconform: { description: Install kubeconform, default: "false" }
   kubescape:   { description: Install kubescape,   default: "false" }
   terraform:   { description: Install terraform,   default: "false" }
+  # … one toggle per tool a job may need: yq, hadolint, trivy, actionlint, k6, a language
+  # toolchain, and `buildx` (setup-buildx + the GHA cache token for `publish:image`).
 
 runs:
   using: composite
@@ -66,25 +68,25 @@ runs:
       if: inputs.task == 'true'
       uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
       with:
-        version: 3.40.1                 # devbox.json: go-task@3.40
+        version: 3.53.1                 # devbox.lock: go-task
 
     - name: Install helm
       if: inputs.helm == 'true'
       uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
       with:
-        version: v3.16.4                # devbox.json: helm@3.16
+        version: v4.3.0                 # devbox.lock: kubernetes-helm
 
     - name: Install kubectl
       if: inputs.kubectl == 'true'
       uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
       with:
-        version: v1.33.4                # devbox.json: kubectl@1.33
+        version: v1.34.2                # devbox.lock: kubectl
 
     - name: Install terraform
       if: inputs.terraform == 'true'
       uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
       with:
-        terraform_version: 1.9.8        # devbox.json: terraform@1.9
+        terraform_version: 1.9.8        # devbox.lock: terraform
         terraform_wrapper: false        # the wrapper mangles exit codes task relies on
 
     # Tools with no maintained setup action: fetch the release, arch-detected.
@@ -92,83 +94,104 @@ runs:
       if: inputs.kubeconform == 'true'
       shell: bash
       env:
-        VERSION: "0.7.0"                # devbox.json: kubeconform@0.7
+        KUBECONFORM_VERSION: "0.8.0"    # devbox.lock: kubeconform
       run: |
         set -euo pipefail
         arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-        curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v${VERSION}/kubeconform-linux-${arch}.tar.gz" \
+        curl -fsSL "https://github.com/yannh/kubeconform/releases/download/v${KUBECONFORM_VERSION}/kubeconform-linux-${arch}.tar.gz" \
           | tar -xz -C /usr/local/bin kubeconform
 
     - name: Install kubescape
       if: inputs.kubescape == 'true'
       shell: bash
       env:
-        VERSION: "3.0.34"               # devbox.json: kubescape@3
+        KUBESCAPE_VERSION: "4.0.15"     # devbox.lock: kubescape
       run: |
         set -euo pipefail
         arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
         curl -fsSL -o /usr/local/bin/kubescape \
-          "https://github.com/kubescape/kubescape/releases/download/v${VERSION}/kubescape-ubuntu-${arch}"
+          "https://github.com/kubescape/kubescape/releases/download/v${KUBESCAPE_VERSION}/kubescape-ubuntu-${arch}"
         chmod +x /usr/local/bin/kubescape
 ```
 
 Rules for this file:
 
 - **Every `uses:` is SHA-pinned** — composite actions are not exempt (see **Pinning actions to digests**).
-- **Every version carries a `# devbox.json: <pkg>@<constraint>` comment.** That comment is what makes the parity checkable by a human *and* by the script below.
+- **Every version carries a `# devbox.lock: <pkg>` comment** naming the package as `devbox.json` spells it. That comment is what `task lint:versions` reads.
 - **Default to `false`** for everything except `task`. A job that only runs unit tests shouldn't install helm.
 - **No arch hardcoding** in the `curl` fallbacks — detect it, same rule as the `dockerfile` skill.
 - `terraform_wrapper: false` — the wrapper wraps stdout/exit codes and breaks `task`'s error propagation.
 
 ## Keeping CI and devbox in sync
 
-`devbox.json` declares the constraint (`helm@3.16`); CI pins a patch inside it (`v3.16.4`). The
-obligation is that **the CI version satisfies the devbox constraint** — same major.minor, patch
-free to differ. Enforce it rather than trusting it:
-
-```bash
-# task ci:versions — fails if a CI pin drifts outside its devbox constraint
-set -euo pipefail
-status=0
-while IFS= read -r line; do
-  ver=$(printf '%s' "$line" | sed -n 's/.*version[_a-z]*:[[:space:]]*v\{0,1\}\([0-9][0-9.]*\).*/\1/p')
-  pkg=$(printf '%s' "$line" | sed -n 's/.*devbox\.json:[[:space:]]*\([a-z0-9-]*\)@.*/\1/p')
-  want=$(printf '%s' "$line" | sed -n 's/.*devbox\.json:[[:space:]]*[a-z0-9-]*@\([0-9.]*\).*/\1/p')
-  [ -n "$ver" ] && [ -n "$want" ] || continue
-  case "$ver" in
-    "$want"|"$want".*) ;;
-    *) echo "✗ $pkg: CI pins $ver but devbox.json declares $want"; status=1 ;;
-  esac
-done < <(grep -n 'devbox\.json:' .github/actions/setup-tools/action.yml)
-[ "$status" -eq 0 ] && echo "✓ CI tool versions match devbox.json"
-exit "$status"
-```
-
-Wire it into `task lint` so a bump in one place fails until it's made in both. Bumping a tool
-is then a two-line change in two files — annoying by design, because the alternative is silent
-dev/CI divergence.
-
-## Standard workflow structure
+`devbox.lock` resolved one exact version per tool; CI installs **that** version, not one
+"compatible" with it. Enforce it as a lint task, so the commit that moves one side fails until
+the other moves too:
 
 ```yaml
-name: CI
+lint:versions:
+  desc: Fail if a tool version in .github/actions/setup-tools drifts from devbox.lock
+  cmds:
+    - |
+      set -eu
+      status=0
+      grep 'devbox.lock:' .github/actions/setup-tools/action.yaml > "${TMPDIR:-/tmp}/ci-versions.$$" || true
+      while IFS= read -r line; do
+        # version: v1.2.3 | terraform_version: 1.2.3 | KUBECONFORM_VERSION: "1.2.3"
+        ver=$(printf '%s' "$line" \
+          | sed -n 's/.*[Vv][Ee][Rr][Ss][Ii][Oo][Nn]:[[:space:]]*"\{0,1\}v\{0,1\}\([0-9][0-9A-Za-z.+-]*\).*/\1/p')
+        pkg=$(printf '%s' "$line" | sed -n 's/.*devbox\.lock:[[:space:]]*\([A-Za-z0-9_.-]*\).*/\1/p')
+        if [ -z "$ver" ] || [ -z "$pkg" ]; then
+          echo "✗ unparseable pin: $line"; status=1; continue
+        fi
+        # `<pkg>@latest` normally; a held-back `<pkg>@1.33` matches too.
+        want=$(jq -r --arg p "$pkg" \
+          '[.packages | to_entries[] | select(.key | startswith($p + "@")) | .value.version][0] // empty' \
+          devbox.lock)
+        if [ -z "$want" ]; then echo "✗ $pkg is not in devbox.lock"; status=1; continue; fi
+        if [ "$ver" != "$want" ]; then echo "✗ $pkg: CI pins $ver but devbox.lock has $want"; status=1; fi
+      done < "${TMPDIR:-/tmp}/ci-versions.$$"
+      rm -f "${TMPDIR:-/tmp}/ci-versions.$$"
+      if [ "$status" -eq 0 ]; then echo "✓ CI tool versions match devbox.lock"; fi
+      exit "$status"
+```
 
+An unparseable or unknown pin is a failure, not a skip — a check that silently skips lines
+reads as a guarantee while asserting nothing. `lint` depends on it, and a pre-commit hook runs
+it when `.github/` or `devbox.lock` changes. A dev container, if the repo has one, gets the same
+check against its own pins.
+
+## Workflow set
+
+| Workflow | Trigger | Does |
+|---|---|---|
+| `audit.yaml` | `pull_request`, push to `main` | The pre-merge gate as parallel jobs: `task lint`, `task test:unit`, `task scan`, `task audit:<env>` (matrix), `task scan:image` |
+| `default.yaml` | push to `main` | Build and push the image, promote it to dev — see [delivery.md](delivery.md) |
+| `production.yaml` | `workflow_dispatch` (optional `revision` input) | Promote a commit on `main` to prod — see [delivery.md](delivery.md) |
+| `devbox-update.yaml` | weekly | `devbox update` as a PR (`devbox` skill) |
+
+Monorepos that run a full-stack test add an e2e job on `pull_request`: `task deploy:all` on a
+kind cluster in the runner, then `task test`, and `task status` on failure.
+
+```yaml
+name: Audit
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: read          # minimum — don't grant write unless the job needs it
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true    # cancel older runs on the same ref
+  cancel-in-progress: true
 
 jobs:
-  audit:
-    name: Audit
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -177,9 +200,30 @@ jobs:
         with:
           helm: "true"
           kubeconform: "true"
+          hadolint: "true"
+          actionlint: "true"
+      - run: task lint        # fmt --check, linters, lint:versions, charts per env
+
+  audit-charts:
+    name: audit (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev, prod]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-tools
+        with:
+          helm: "true"
           kubescape: "true"
-      - run: task audit
+      - run: task audit:${{ matrix.env }}
 ```
+
+Every job sets `timeout-minutes`. `actionlint` runs as `task lint:workflows`; self-hosted runner
+labels go in `.github/actionlint.yaml` so it doesn't flag them.
 
 ## Security hardening
 
@@ -244,8 +288,6 @@ updates:
       interval: weekly
 ```
 
-> The `@vX` tags shown elsewhere in this skill and its companion files (`kubernetes-ci.md`, `cross-repo-promotion.md`) are written that way for readability — real workflows must SHA-pin as above.
-
 ## Matrix strategies
 
 Use matrix for running the same job across environments, platforms, or named dimensions:
@@ -286,15 +328,13 @@ The setup actions above are fast and need no caching of their own. For language-
     key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
 ```
 
-## Workflow split: PR vs merge vs release
+## Delivery
 
-| Trigger | Workflow | Jobs |
-|---|---|---|
-| Pull request | `ci.yaml` | audit (+ plan for IaC) |
-| Push to main | `ci.yaml` | apply/deploy (gated by environment) |
-| Tag push | `release.yaml` | build + publish artifacts/images |
-
-Keep release concerns out of the PR workflow — image pushes, package publishes, and environment deploys triggered by tags live in a separate `release.yaml`.
+Images are built once per commit on `main`, tagged with the short commit sha and **deployed by
+digest**; environments move by editing values or the ApplicationSet in git, never by a CI job
+talking to a cluster. Which promotion mode (bot commit or PR), which tag scheme, and same-repo vs
+separate GitOps repo are per-repo choices — [delivery.md](delivery.md) has the decision table and
+the canonical jobs.
 
 ## Uploading artifacts
 
@@ -311,29 +351,36 @@ Upload scan/audit results even on failure so they're available for triage:
 
 ## Secrets and fork PRs
 
-Fork PRs cannot access base repo secrets. Use `if: secrets.X != ''` to skip steps that need secrets:
+Fork PRs get no secrets. The `secrets` context is **not available in `if:`**, so map the check
+to an env var and test that:
 
 ```yaml
-- name: Run integration tests
-  if: secrets.API_KEY != ''
-  run: task test:integration
-  env:
-    API_KEY: ${{ secrets.API_KEY }}
+jobs:
+  integration:
+    env:
+      HAS_API_KEY: ${{ secrets.API_KEY != '' }}
+    steps:
+      - name: Run integration tests
+        if: env.HAS_API_KEY == 'true'
+        run: task test:integration
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
 ```
 
-Document required secrets in the workflow file with setup instructions:
+A whole job that needs secrets is simpler to gate on origin:
+`if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository`.
 
-```yaml
-# Required secrets:
-# AWS_ROLE_ARN — IAM role ARN for OIDC federation
-# Create via: gh secret set AWS_ROLE_ARN
-```
+Document required secrets and variables in the workflow's header comment, including where they
+come from (repo secret, org variable, GitHub App).
 
 ## Concurrency: cancel vs serialize
 
 `cancel-in-progress: true` — correct for PR checks. Cancel the old run when a new push arrives.
 
-`cancel-in-progress: false` — correct for deploys. Never cancel an in-progress apply or deploy.
+`cancel-in-progress: false` — correct for anything that publishes or deploys: a half-pushed
+image or a half-written values commit is worse than a slow queue. A workflow that does both
+checks and publishing cancels everywhere except `main`:
+`cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}`.
 
 ```yaml
 # For deploy jobs:
@@ -348,10 +395,9 @@ concurrency:
 |---|---|
 | `task: command not found` | the `setup-tools` step was omitted, or its `task` input was set to `"false"` |
 | `task X` hangs | Task waiting for stdin — add `--yes` or non-interactive flags |
-| a tool works locally but not in CI | its version is missing from `setup-tools`, or drifted from `devbox.json` — run the parity check |
+| a tool works locally but not in CI | its version is missing from `setup-tools`, or drifted from `devbox.lock` — `task lint:versions` |
 | Cache miss every run | Cache key changes each run — check that lockfiles aren't being modified before the cache step |
-| Fork PRs skip steps | Expected — forks can't access base secrets; guard with `if: secrets.X != ''` |
-| Job slow on first run | Cold Nix store — subsequent runs hit the cache |
+| Fork PRs skip steps | Expected — forks get no secrets; gate on an env var, never `secrets.X` in `if:` |
 
 ## Kubernetes CI/CD — reference files
 
@@ -359,8 +405,9 @@ For Helm/ArgoCD repos the pipeline splits across two companion files; read the o
 
 | File | Covers | When |
 |---|---|---|
-| `kubernetes-ci.md` | lint/template/audit matrix over environments, the `.argo/` render check, canonical `ci.yaml`, branch protection | PR-time checks |
-| `cross-repo-promotion.md` | promoting the built image tag into the separate GitOps repo via a scoped GitHub App token and an auto-merged PR | merge-time deploy |
+| `kubernetes-ci.md` | lint/template/audit matrix over environments, the `.argo/` render check, branch protection | PR-time checks |
+| `delivery.md` | image build on `main`, sha + digest tagging, dev/prod promotion in the same repo | merge-time and release |
+| `cross-repo-promotion.md` | promoting into a **separate** GitOps repo via a scoped GitHub App token and an auto-merged PR | merge-time, separate-repo topology only |
 
 ## Companion skills — offer after completing
 
@@ -368,7 +415,7 @@ When the CI workflow is done, check the repo and offer whichever of these are mi
 
 | Skill | Offer when |
 |-------|-----------|
-| `devbox` | No `devbox.json` — CI does not use it, but it is the declared source of the versions `setup-tools` must match |
+| `devbox` | No `devbox.json`/`devbox.lock` — CI does not use devbox, but the lock is the source of the versions `setup-tools` installs |
 | `taskfile` | No `Taskfile.yaml` / `Taskfile.yml` in the repo root — CI calls tasks, so this is a blocker if missing |
 | `document` | No `docs/ARCHITECTURE.md`, or existing README doesn't describe the CI/CD pipeline |
 

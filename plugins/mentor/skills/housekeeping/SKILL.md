@@ -44,10 +44,10 @@ Do not inline `tidy`, `prune`, or `document` logic here. Invoke each as its own 
 ```yaml
 version: "1"
 lastRun: ""          # ISO timestamp — updated at the start of each run
-repoRoot: ""         # absolute path — sanity-check on re-run
+repo: ""             # `git remote get-url origin` — sanity-check on re-run (not a path: it differs per clone)
 items:
   <item-id>:
-    status: pending | completed | skipped | failed
+    status: pending | completed | skipped | failed | flagged
     completedAt: ""  # set when status is resolved
     action: ""       # what was done, why skipped, or what manual action is needed
 ```
@@ -55,15 +55,15 @@ items:
 **Item ID format**: `<pass>.<area>.<target>.<check>`
 
 Examples:
-- `p1.devbox.tasks.cluster-up`
-- `p1.taskfile.tasks.template`
+- `p1.devbox.init-hook`
+- `p1.taskfile.charts`
 - `p1.taskfile.ci-integration`
 - `p2.helm.api.chart-yaml.name-matches-dir`
 - `p2.helm.api.helpers.selector-no-version`
 - `p3.k8s.api.security.run-as-non-root`
 - `p3.k8s.api.resources.limits-set`
 - `p3.k8s.api.probes.readiness-exists`
-- `p4.argo.applicationset.go-template`
+- `p4.argo.applicationset.env-revision`
 - `p5.ci.workflow.calls-tasks`
 - `p6.tidy.helm.api.deployment`
 - `p7.prune.helm.api.values`
@@ -80,14 +80,18 @@ Examples:
 3. **Execute passes in order** — for each pass, enumerate items, skip `completed`/`skipped`, process the rest.
 4. **Emit a breadcrumb per item** — one line of conversational output:
    ```
-   [completed] p1.taskfile.tasks.template — added template:dev and template:prod tasks
-   [skipped]   p1.taskfile.tasks.cluster-up — repo has no kind cluster setup
+   [completed] p1.taskfile.charts — added template:dev and template:prod tasks
+   [skipped]   p1.taskfile.local-loop — repo has no kind cluster setup
    [failed]    p2.helm.api.values.no-latest — image.tag: latest in dev/values.yaml — manual fix needed
    ```
-5. **Convergence check** — after all passes complete, if zero items transitioned `pending → completed` in this run, declare convergence and stop.
-6. **Non-convergence** — list remaining `pending` and `failed` items. Stop. The next run picks up automatically.
+5. **Convergence check** — after all passes, the repo has converged when **no item is
+   `pending` or `failed`**. Otherwise run another cycle if this one completed anything; if it
+   completed nothing, stop and report — what's left needs a human.
+6. **Report** remaining `pending`, `failed` and `flagged` items. The next run picks up from state.
 
-**Convergence = no new completions in a full cycle.** `failed` items block convergence until a human resolves them and re-runs.
+`failed` = needs a human fix, blocks convergence. `flagged` = a proposal awaiting the user's
+yes/no (every `prune` finding) — reported, never blocking; the user's answer turns it into
+`completed` or `skipped`.
 
 ---
 
@@ -97,7 +101,7 @@ Examples:
 - Adding missing keys to `values.yaml` with their canonical defaults
 - Adding missing helpers to `_helpers.tpl`
 - Adding `ignoreMissingValueFiles: true`
-- Adding `goTemplate: true` + `missingkey=default`
+- Adding `goTemplate: true` + `missingkey=error`
 - Creating stub files (`NOTES.txt`, `.helmignore`, `defaults/values.yaml`)
 - Adding standard task definitions (`template:dev`, `lint`, `audit`) from the `taskfile` skill
 - Setting `serviceAccount.automount: false`
@@ -123,38 +127,29 @@ Goal: tooling and automation work before touching chart content.
 
 | Item | Check | Auto-fix |
 |---|---|---|
-| `p1.devbox.exists` | `devbox.json` present | Create from `devbox` skill template |
-| `p1.devbox.envrc` | `.envrc` present with `eval "$(devbox generate direnv --print-envrc)"` | Create |
-| `p1.devbox.packages.helm` | `helm` pinned | Add |
-| `p1.devbox.packages.kubectl` | `kubectl` pinned | Add |
-| `p1.devbox.packages.kind` | `kind` pinned (if cluster scripts exist) | Add |
-| `p1.devbox.packages.skaffold` | `skaffold` pinned (if `skaffold.yaml` exists) | Add |
-| `p1.devbox.packages.go-task` | `go-task` pinned | Add |
-| `p1.devbox.packages.kubeconform` | `kubeconform` pinned | Add |
-| `p1.devbox.packages.kubescape` | `kubescape` pinned | Add |
-
-Apply the full `devbox` skill completion checklist. All packages must be version-pinned.
+| `p1.devbox.exists` | `devbox.json` and `devbox.lock` present | Create; `devbox install` writes the lock |
+| `p1.devbox.envrc` | `.envrc` with `eval "$(devbox generate direnv --print-envrc)"` | Create |
+| `p1.devbox.latest` | Packages are `@latest` (a held-back constraint carries a reason) | Rewrite to `@latest`, `devbox update` — flag if a constraint looks deliberate |
+| `p1.devbox.packages` | Every tool a task calls is a devbox package (`kubernetes-helm`, `kubectl`, `kind`, `skaffold`, `kubeconform`, `kubescape`, `hadolint`, `trivy`, `actionlint`, `yq-go`, `pre-commit`, `gitleaks`, as used) | Add |
+| `p1.devbox.scripts-delegate` | Every `shell.scripts` entry is `task <name>` | Rewrite; move logic into a task |
+| `p1.devbox.init-hook` | `init_hook` is fast and non-interactive (`task install:hooks`, toolchain setup); no secret exports | Move secret fetching to `pull:secrets`; flag interactive logins |
+| `p1.devbox.in-devbox` | `scripts/in-devbox` exists; local pre-commit hooks call tasks through it | Add |
 
 #### 1b. Taskfile — load `taskfile` skill
 
 | Item | Check | Auto-fix |
 |---|---|---|
-| `p1.taskfile.exists` | `Taskfile.yaml` present | Create from `taskfile` skill's canonical Helm skeleton |
-| `p1.taskfile.tasks.default` | `default` task lists available tasks | Add |
-| `p1.taskfile.tasks.template` | `template`, `template:dev`, `template:prod` tasks defined | Add per `taskfile` skill |
-| `p1.taskfile.tasks.lint` | `lint`, `lint:dev`, `lint:prod` tasks defined | Add |
-| `p1.taskfile.tasks.audit` | `audit`, `audit:dev`, `audit:prod` tasks defined | Add |
-| `p1.taskfile.tasks.scan` | `scan` task defined (kubescape) | Add |
-| `p1.taskfile.tasks.clean` | `clean` task defined | Add |
-| `p1.taskfile.tasks.cluster-up` | `cluster:up` present (if kind is in devbox) | Add from `devbox` skill |
-| `p1.taskfile.tasks.cluster-down` | `cluster:down` present | Add |
-| `p1.taskfile.tasks.cluster-reset` | `cluster:reset` present | Add |
-| `p1.taskfile.output-dir` | `.argo/` output directory convention used | Update if using a different path |
-| `p1.taskfile.values-layering` | `_template` task passes `values.yaml` → `defaults/values.yaml` → `<env>/values.yaml` in that order | Fix ordering |
-| `p1.taskfile.ci-integration` | CI workflow calls `task audit`, not inline helm commands | Flag only — CI is read-only for this pass |
-| `p1.taskfile.destructive-prompt` | Any destructive task (`destroy`, `db:drop`, `apply:prod`) has `prompt:` | Add `prompt:` where missing |
-
-Apply the full `taskfile` skill completion checklist. The `action:env` naming convention must be followed.
+| `p1.taskfile.exists` | `Taskfile.yaml` present | Create from the `taskfile` skill and `helm-tasks.md` |
+| `p1.taskfile.naming` | `verb:qualifier` everywhere — no `dev:lint`, `lint-dev`, or second qualifier | Rename; update callers (CI, hooks, devbox scripts, README) in the same item |
+| `p1.taskfile.lint-check-only` | `lint`/`audit` never run a rewriting `fmt` | Swap for the `--check` form |
+| `p1.taskfile.standard` | `default`, `fmt`, `validate`, `lint`, `test`, `scan`, `audit`, `clean`, `install:hooks`, `scan:secrets` | Add |
+| `p1.taskfile.charts` | `template:<env>`, `lint:<env>` (helm lint + kubeconform), `audit:<env>` | Add per `helm-tasks.md` |
+| `p1.taskfile.parity` | `lint:versions` and the repo's `_parity` checks exist and run from `lint`/`validate` | Add |
+| `p1.taskfile.local-loop` | Local cluster created idempotently by a task; `deploy`/`watch`/`stop`/`delete` per target; kind-context guard on every cluster task | Add |
+| `p1.taskfile.promotion` | `promote:<env>` / `release:<env>` exist when the repo uses GitOps delivery | Add |
+| `p1.taskfile.values-layering` | `_charts`/`_template` passes `values.yaml` → `defaults/values.yaml` → `<env>/values.yaml` | Fix ordering |
+| `p1.taskfile.ci-integration` | CI, hooks and devbox scripts call tasks, not inline commands | Flag only — CI is Pass 5 |
+| `p1.taskfile.destructive-prompt` | Destructive tasks (`delete:kind`, `reset:kind`, `destroy:*`, `trigger:production`) have `prompt:` | Add |
 
 #### 1c. Container build — load `dockerfile` and `docker-compose` skills
 
@@ -171,6 +166,8 @@ for it.
 | `p1.dockerfile.exists` | `Dockerfile` present when the repo has application source | Flag — generating one needs the `dockerfile` skill's full analysis, not a template |
 | `p1.dockerfile.stages` | Four named stages: `base`, `build`, `develop`, `production` | Flag — restructuring is not mechanical |
 | `p1.dockerfile.no-copy-all` | No `COPY . .` in any stage | Flag |
+| `p1.dockerfile.dockerignore` | A `.dockerignore` at every build-context root — per service in a monorepo, none shared at the root | Create from `dockerfile/dockerignore.md`; split a shared root file per service |
+| `p1.git.gitignore-layout` | Root `.gitignore` holds only repo-wide entries; each monorepo service has its own `.gitignore` for its language; no trailing comments (`git` skill) | Move per-language lines into the service files |
 | `p1.dockerfile.volumes-declared` | Every runtime-writable path declared with `VOLUME` | Flag — the path list comes from reading the app |
 | `p1.dockerfile.digest-pinned` | `production` base image pinned by digest | Flag — needs a registry lookup |
 | `p1.compose.target-develop` | `docker-compose.yaml` builds `target: develop`, not the default (production) stage | Set |
@@ -197,7 +194,7 @@ Critical items to verify explicitly (these are commonly missed):
 |---|---|---|
 | `p2.helm.<chart>.chart-yaml.name-matches-dir` | `name:` field matches directory name | Update |
 | `p2.helm.<chart>.chart-yaml.appversion-not-scaffold` | `appVersion` is not `"1.16.0"` | Flag |
-| `p2.helm.<chart>.values.standard-keys` | All 14 standard infrastructure keys present | Add missing with empty defaults |
+| `p2.helm.<chart>.values.standard-keys` | Every standard infrastructure key the `helm` skill lists is present | Add missing with empty defaults |
 | `p2.helm.<chart>.values.sa-automount` | `serviceAccount.automount: false` | Set |
 | `p2.helm.<chart>.helpers.selector-no-version` | `selectorLabels` does not include `app.kubernetes.io/version` | Remove |
 | `p2.helm.<chart>.templates.scheduling-fields` | All 5 scheduling fields in Deployment/StatefulSet/CronJob | Add missing |
@@ -206,6 +203,9 @@ Critical items to verify explicitly (these are commonly missed):
 | `p2.helm.<chart>.defaults.exists` | `defaults/values.yaml` present | Create stub |
 | `p2.helm.<chart>.defaults.security-context` | Security context set from `kubernetes` skill standards | Add |
 | `p2.helm.<chart>.defaults.reloader` | `reloader.stakater.com/auto: "true"` in `podAnnotations` | Add |
+| `p2.helm.<chart>.local-overlay` | `local/values.yaml` for skaffold (`pullPolicy: Never`, no pull secrets) | Create |
+| `p2.helm.<chart>.image-helper` | Images resolve through the `image` helper; `prod/values.yaml` sets `requireDigest: true` | Add |
+| `p2.helm.<chart>.tests` | `templates/tests/` has a connectivity test | Add |
 
 **If `database` block exists in values**, load `helm/postgres.md` and apply its checklist under `p2.helm.<chart>.postgres.*`.
 
@@ -242,7 +242,7 @@ kubescape scan framework nsa deploy/charts/<chart> --severity-threshold high
 
 For each finding from kubescape:
 - Auto-fix mechanical issues (missing securityContext fields already covered above)
-- For ambiguous findings, add an entry to `.kubescape/exceptions.json` with a `reason` field and set `status: failed`
+- For ambiguous findings, set `status: failed` with the control and its rationale, and ask. Only after the user confirms it is intentional, add the `.kubescape/exceptions.json` entry with a `reason` (`kubernetes` skill, *End-of-task audit*)
 
 ---
 
@@ -255,22 +255,24 @@ Goal: ApplicationSets and local dev config meet the standards in `argo-applicati
 | Item | Check | Auto-fix |
 |---|---|---|
 | `p4.argo.<f>.go-template` | `goTemplate: true` | Add |
-| `p4.argo.<f>.missing-key-default` | `goTemplateOptions: [missingkey=default]` | Add |
-| `p4.argo.<f>.namespace-metadata` | `managedNamespaceMetadata` with full PSA label set | Add standard block |
+| `p4.argo.<f>.missing-key-error` | `goTemplateOptions: [missingkey=error]`; optional keys read with `hasKey` | Set; fix templates that relied on `<no value>` |
+| `p4.argo.<f>.env-revision` | Each env element carries `revision`; dev `main`, prod a full SHA; `targetRevision: "{{ .revision }}"` | Flag — the prod SHA must be chosen by a human |
+| `p4.argo.<f>.namespace-metadata` | `managedNamespaceMetadata` with the PSA label set | Add standard block |
 | `p4.argo.<f>.ignore-missing-values` | `ignoreMissingValueFiles: true` | Add |
-| `p4.argo.<f>.values-layering` | `values.yaml → defaults/values.yaml → <env>/values.yaml` | Reorder |
-| `p4.argo.<f>.sync-options` | ServerSideApply, ApplyOutOfSyncOnly, Wait | Add missing |
-| `p4.argo.<f>.prune-explicit` | `prune:` explicitly set | Add `prune: false` |
+| `p4.argo.<f>.values-layering` | `values.yaml → defaults/values.yaml → <env>/values.yaml`; never `local/` | Reorder |
+| `p4.argo.<f>.sync-options` | `ServerSideApply`, `ApplyOutOfSyncOnly`, `SkipDryRunOnMissingResource` in `syncOptions`; no `Wait=true` | Fix |
+| `p4.argo.<f>.no-tracking-label` | No hand-set `argocd.argoproj.io/instance` label, no `refresh` annotation, no sync-wave on generated Applications | Remove |
+| `p4.argo.<f>.prune-explicit` | `prune` explicitly set or intentionally default | Leave default; note it |
 
 **Load `skaffold` skill** and apply its checklist. Item IDs: `p4.skaffold.<check>`.
 
 | Item | Check | Auto-fix |
 |---|---|---|
-| `p4.skaffold.exists` | `skaffold.yaml` present | Create from `skaffold` skill template |
-| `p4.skaffold.push-false` | `local.push: false` | Set |
-| `p4.skaffold.kube-context` | `kubeContext: kind-dev` | Set |
-| `p4.skaffold.values-layering` | `valuesFiles` order matches `taskfile` and `helm` layer order | Fix |
-| `p4.skaffold.dev-overrides` | `dev/values.yaml` has `pullPolicy: IfNotPresent`, empty `imagePullSecrets` | Add |
+| `p4.skaffold.exists` | `skaffold.yaml` present (per service + root `requires:` in a monorepo) | Create from the `skaffold` skill |
+| `p4.skaffold.push-false` | `build.local.push: false`, `target: develop` | Set |
+| `p4.skaffold.kube-context` | `deploy.kubeContext: kind-<cluster>` matching the Taskfile's cluster | Set |
+| `p4.skaffold.helm-deployer` | `deploy.helm` (a real release), not `manifests.helm` + kubectl | Convert |
+| `p4.skaffold.values-layering` | `values.yaml → defaults/ → local/values.yaml` | Fix |
 
 ---
 
@@ -294,26 +296,30 @@ Goal: every required file and folder for CI and GitOps delivery is present and f
 
 | Item | Check | Auto-fix |
 |---|---|---|
-| `p5.ci.workflow.ci-exists` | `.github/workflows/ci.yaml` (or `ci.yml`) present | Create from `github-actions` skill template |
-| `p5.ci.workflow.release-exists` | `.github/workflows/release.yaml` present | Create stub with image build trigger on tag push |
+| `p5.ci.workflow.audit-exists` | `audit.yaml` (PR checks) present | Create from the `github-actions` skill |
+| `p5.ci.workflow.devbox-update` | Weekly `devbox update` PR workflow present | Create from the `devbox` skill |
 | `p5.ci.workflow.calls-tasks` | Every `run:` step delegates to `task X`, no inline helm/kubectl | Flag inline commands for extraction to Taskfile |
-| `p5.ci.setup-tools-action` | `.github/actions/setup-tools/action.yml` exists and each job installs only the tools it needs | Create from the `github-actions` skill template |
+| `p5.ci.setup-tools-action` | `.github/actions/setup-tools/action.yaml` exists and each job installs only the tools it needs | Create from the `github-actions` skill template |
 | `p5.ci.no-devbox-in-ci` | No `devbox-install-action` and no `devbox run` in any workflow — CI installs tools via pinned setup actions | Replace with a `setup-tools` step |
-| `p5.ci.version-parity` | Every version in `setup-tools` carries a `# devbox.json: <pkg>@<constraint>` comment and satisfies that constraint | Flag a mismatch — picking which side is correct needs a human |
-| `p5.ci.workflow.concurrency` | `concurrency` block with `cancel-in-progress: true` | Add |
+| `p5.ci.version-parity` | Every version in `setup-tools` carries `# devbox.lock: <pkg>` and equals the lock; `task lint:versions` passes | Set CI to the lock's version — the lock is the source of truth |
+| `p5.ci.workflow.concurrency` | `concurrency` on every workflow: cancel for checks, never for publishing/promotion | Add |
+| `p5.ci.workflow.timeouts` | Every job sets `timeout-minutes` | Add |
+| `p5.ci.workflow.actionlint` | `task lint:workflows` runs actionlint | Add |
 | `p5.ci.workflow.minimal-permissions` | `permissions: contents: read` at workflow level | Add |
 | `p5.ci.workflow.sha-pinned-actions` | **Every** `uses:` is pinned to a full 40-char commit SHA with the version in a trailing comment — the `github-actions` skill owns this rule; a mutable `@v4`/`@main` tag is a finding, not an acceptable state | Resolve with `gh api repos/<o>/<r>/commits/<tag> --jq .sha`, or `pinact run` for the whole tree. Flag if the SHA can't be resolved offline |
 | `p5.ci.workflow.persist-credentials-false` | `actions/checkout` has `persist-credentials: false` when downstream steps don't push | Add |
 | `p5.ci.workflow.audit-step` | CI runs `task audit` (or `audit:dev`) | Add step |
 | `p5.ci.workflow.matrix-envs` | For multi-env repos, `strategy.matrix.env` produces per-env audit runs | Add matrix |
 
-#### Release workflow — image build
+#### Delivery — load `github-actions/delivery.md`
 
 | Item | Check | Auto-fix |
 |---|---|---|
-| `p5.ci.release.tag-trigger` | `release.yaml` triggers on `tags: ['v*']` | Set |
-| `p5.ci.release.oidc-auth` | Uses OIDC (`id-token: write`) rather than static registry credentials | Flag — registry-specific, cannot auto-fill |
-| `p5.ci.release.image-tag-update` | Release workflow updates image tag in values files and pushes to deploy branch | Flag — repo-specific wiring |
+| `p5.ci.delivery.default` | `default.yaml` builds on push to `main`: skip if the tag exists, `scan:image` before push, multi-arch `publish:image`, digest resolved | Flag — registry and auth are repo-specific |
+| `p5.ci.delivery.oidc` | Registry and cloud access via OIDC, no long-lived credentials | Flag |
+| `p5.ci.delivery.promote-dev` | dev promotion is a task (`promote:dev`) run by CI, or the moving-`:main` scheme | Flag — scheme is the user's choice |
+| `p5.ci.delivery.production` | `production.yaml` (`workflow_dispatch`, revision input, ancestor check) runs `promote:prod` + `release:prod`; gated by the `prod` environment | Flag |
+| `p5.ci.delivery.no-cluster-access` | No workflow runs `kubectl`/`helm upgrade` against a real cluster | Flag |
 
 #### ArgoCD folder setup
 
@@ -349,17 +355,21 @@ Goal: remove dead code and AI context bloat, per the `prune` skill.
 
 **Load `prune` skill.** Run the full `prune` checklist. Item IDs: `p7.prune.<category>.<target>`.
 
-**Do not auto-delete anything.** Set `status: failed` for every finding, with the file path, line number, and rationale. Deletion requires explicit confirmation from the user.
+This pass owns **commented-out code** (`tidy` leaves it to `prune`): every block of disabled code
+in source, templates, workflows and Taskfiles is a `flagged` item proposing deletion — git keeps
+the history. The one exception is listed below: the recommended shapes `helm` requires in
+`values.yaml`.
+
+**Do not auto-delete anything.** Set `status: flagged` for every finding, with the file path, line number, and rationale. Deletion requires explicit confirmation from the user.
 
 ### Out of scope for this pass — do not flag
 
-Earlier passes deliberately create things `prune`'s generic heuristics would call bloat. Flagging them makes this pass fight Pass 2 and **the sweep can never converge**, because `failed` items block convergence. Skip:
+Earlier passes deliberately create things `prune`'s generic heuristics would call bloat. Flagging them makes this pass fight Pass 2 on every run. Skip:
 
 - **The standard infrastructure keys** in `values.yaml` (`nodeSelector: {}`, `tolerations: []`, `extraObjects: []`, …). The `helm` skill mandates all of them, even empty, so overlays can set them without the chart "supporting" them. They are interface, not dead config.
 - **Commented-out recommended shapes** in `values.yaml` (the `resources:` / `autoscaling:` / `metrics:` blocks). The `helm` skill requires these as inline documentation of every knob.
 - **Placeholder-looking values in the base `values.yaml`** (`example.com`, empty strings). The base layer is scaffold defaults by design; real values live in `defaults/` and `<env>/`. Only flag a placeholder that appears in `defaults/` or an env overlay, where it *is* a bug.
 - **`docker-compose.yaml`, `skaffold.yaml`, `.envrc`** being unreferenced by CI. They're local inner-loop tooling; nothing in CI is supposed to call them.
-- **Commented-out code blocks** — `tidy` already owns these at Pass 6. Two passes reporting one finding with different verdicts is a boundary bug, not thoroughness.
 
 Everything else in the `prune` checklist applies normally: genuinely unreferenced values, unused `_helpers.tpl` partials, dead template files, orphaned scripts, stale dependencies.
 
@@ -378,7 +388,7 @@ Goal: README, architecture docs, and chart-level documentation are present and a
 | `p8.docs.readme` | `README.md` present with local dev section | Create or update |
 | `p8.docs.architecture` | `docs/ARCHITECTURE.md` present with Mermaid component diagram | Create stub |
 | `p8.docs.taskfile-listed` | README documents `task --list` as the entry point | Add |
-| `p8.docs.local-dev-loop` | README explains `devbox run cluster:up` + `skaffold dev` flow | Add |
+| `p8.docs.local-dev-loop` | README explains `direnv allow`, then `task watch:kind` / `task watch:compose` | Add |
 | `p8.docs.chart-descriptions` | Each `Chart.yaml` has a non-empty `description:` | Flag — needs human input |
 
 **Hard rules from `document` skill** (that skill is authoritative — these are a reminder, not a restatement):
@@ -391,29 +401,25 @@ Goal: README, architecture docs, and chart-level documentation are present and a
 
 ## Convergence
 
-**Converged** = a full cycle (Passes 1–8) produces zero `pending → completed` transitions.
-
-Before declaring convergence:
-1. No items are in `pending` state
-2. All `failed` items have been reviewed (either manually fixed and re-run, or explicitly overridden to `skipped` by the user)
-3. Pass 8 (docs) completed — documentation reflects the final state of all the work done in Passes 1–7
+**Converged** = after a full cycle (Passes 1–8), no item is `pending` or `failed`, and Pass 8
+ran last so the docs describe the final state. `flagged` items are listed for the user's
+decision but don't block.
 
 Report format:
 ```
-Converged.
+Converged (5 flagged for your decision).
   Pass 1 (Foundation):       12 completed,  2 skipped
-  Pass 2 (Helm):             31 completed,  4 skipped,  1 failed
-  Pass 3 (K8s standards):    14 completed,  2 skipped,  3 failed
+  Pass 2 (Helm):             31 completed,  4 skipped
+  Pass 3 (K8s standards):    14 completed,  2 skipped
   Pass 4 (Argo/Skaffold):    11 completed,  1 skipped
-  Pass 5 (CI):                9 completed,  2 skipped,  1 failed
+  Pass 5 (CI):                9 completed,  2 skipped
   Pass 6 (Tidy):              8 completed
   Pass 7 (Prune):             0 completed,  5 flagged (awaiting confirmation)
   Pass 8 (Docs):              4 completed
 
-  Failed (manual review):
-    p2.helm.api.values.no-latest   — image.tag: latest in dev/values.yaml
-    p3.k8s.api.resources.limits-set — resources block empty on app container
-    p5.ci.release.oidc-auth        — OIDC role ARN not known; add to repo secrets
+  Flagged (prune proposals):
+    p7.prune.helm.api.values       — 3 keys unreferenced by any template
+    p7.prune.files.scripts         — scripts/old-deploy.sh called by nothing
 ```
 
 ---
@@ -428,7 +434,7 @@ action needed. Examples for each status are in [breadcrumbs.md](breadcrumbs.md).
 
 ## Re-run behaviour
 
-1. Load state, verify `repoRoot` matches.
+1. Load state, verify `repo` matches the `origin` remote.
 2. Skip all `completed` and `skipped` items.
 3. Re-check `pending` and `failed` — if a human fixed a `failed` item, it will now pass.
 4. New files discovered since last run (new chart, new ApplicationSet) produce new item IDs processed as `pending`.
@@ -438,7 +444,7 @@ action needed. Examples for each status are in [breadcrumbs.md](breadcrumbs.md).
 
 ## Checklist
 
-- [ ] State file created before any item is processed; `repoRoot` set
+- [ ] State file created before any item is processed; `repo` set
 - [ ] `lastRun` updated at the **start** of the run, not the end
 - [ ] State written after **each item** individually — no batching
 - [ ] Every `skipped` item has a human-readable reason
@@ -446,5 +452,5 @@ action needed. Examples for each status are in [breadcrumbs.md](breadcrumbs.md).
 - [ ] Passes run in order 1 → 8; a pass is complete only when all its items are resolved
 - [ ] `tidy`, `prune`, and `document` are invoked as passes, not inlined
 - [ ] `helm template` is run to validate after Pass 2 items that modify templates
-- [ ] Convergence declared only when a full cycle produces zero new completions
-- [ ] `failed` items block convergence — they are always reported in the summary
+- [ ] Convergence declared only when nothing is `pending` or `failed`
+- [ ] `failed` and `flagged` items are always reported in the summary

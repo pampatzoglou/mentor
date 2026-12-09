@@ -4,7 +4,7 @@ The `action` field is the human-readable record. Write it as if explaining to so
 
 ```yaml
 # Good
-p1.taskfile.tasks.template:
+p1.taskfile.charts:
   status: completed
   completedAt: "2026-05-25T10:05:00Z"
   action: >
@@ -34,4 +34,13 @@ p2.helm.api.values.no-latest:
   action: >
     dev/values.yaml:8 has image.tag: latest. Replace with a pinned tag
     or commit SHA. This is a security/reproducibility issue — not auto-fixed.
+
+# Good
+p7.prune.helm.api.values:
+  status: flagged
+  completedAt: ""
+  action: >
+    values.yaml keys worker.batchSize, worker.queue and legacyMode are read
+    by no template (grep of templates/ and _helpers.tpl). Proposed: delete
+    all three. Awaiting your yes/no.
 ```

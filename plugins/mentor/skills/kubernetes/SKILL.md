@@ -13,8 +13,8 @@ metadata:
 Before starting any task, load these skills:
 
 - `helm` — chart anatomy, values layering, `_helpers.tpl`, local validation
-- `devbox` — tool pinning for local dev, `.envrc`, cluster lifecycle scripts
-- `taskfile` — `action:env` naming (`template:dev`, `audit:prod`), standard task set
+- `devbox` — tool versions (`devbox.lock`), `.envrc`; the local kind cluster is a `taskfile` task
+- `taskfile` — `verb:qualifier` naming (`template:dev`, `audit:prod`, `deploy:kind`), standard task set
 
 Also load `skaffold` for local dev tasks, `github-actions` for CI tasks, and `document` for README/ARCHITECTURE.md tasks.
 

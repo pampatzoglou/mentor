@@ -57,11 +57,17 @@ Per service, mount it and point the app at the file with the `*_FILE` convention
 
 ```yaml
     environment:
+      - DB_USERNAME_FILE=/var/run/secrets/db/username
       - DB_PASSWORD_FILE=/var/run/secrets/db/password
     secrets:
+      - source: db_username
+        target: /var/run/secrets/db/username
       - source: db_password
         target: /var/run/secrets/db/password
 ```
+
+Every key of the block is a file, the username included — the chart mounts the whole block, so a
+literal here is a value dev has that prod doesn't.
 
 **Mount to the nested path, not a flat file.** `target: /run/secrets/db_password` is the tempting shorthand and it breaks the whole premise: a mounted Kubernetes Secret produces a *directory of keys*, so the chart's path is `/var/run/secrets/db/password`. Flatten it here and `DB_PASSWORD_FILE` has to differ between dev and prod — the one thing this parity exercise exists to prevent. (`/var/run` is a symlink to `/run` on Debian and distroless-Debian, so they resolve identically; write the same string as the chart so the match is auditable.)
 
@@ -73,15 +79,17 @@ The chart handles that with `secretKeyRef`; compose has no equivalent, and a lit
     environment:
       - DB_PASSWORD_FILE=/var/run/secrets/db/password
     entrypoint: ["/bin/sh", "-c", 'export DB_PASSWORD="$$(cat "$$DB_PASSWORD_FILE")"; exec "$$@"', "--"]
+    command: ["/app/server"]          # required: overriding entrypoint discards the image's CMD
 ```
 
-(`$$` escapes compose's own interpolation.) Better still, put that shim in the image so the same
+(`$$` escapes compose's own interpolation. Without `command:`, `"$@"` is empty and the container
+exits at once.) Better still, put that shim in the image so the same
 two lines run in the cluster — then dev and prod produce the env var the same way, from the same
 file, and neither compose nor the chart holds a value. Third-party images usually ship this
 already as the `*_FILE` convention (`POSTGRES_PASSWORD_FILE`, `MYSQL_ROOT_PASSWORD_FILE`) — use it
 rather than writing a shim.
 
-**Where the files come from.** `./secrets/` is gitignored and populated from the **same Vault paths the cluster reads via ExternalSecret** — see the `secrets` skill for `task secrets:pull`, and the `devbox` skill for pulling on shell entry.
+**Where the files come from.** `./secrets/` is gitignored and populated from the **same Vault paths the cluster reads via ExternalSecret** — see the `secrets` skill for `task pull:secrets`, and the `devbox` skill for pulling on shell entry.
 
 `.gitignore`:
 
@@ -124,7 +132,7 @@ Never add `platform:` to a service you build yourself — that forces emulation 
 
 ## Per-service hardening — the securityContext block
 
-Apply this to every service by default; relax only with a comment explaining why (the NAS reference does exactly this — e.g. pihole omits `no-new-privileges` because `pihole-FTL` needs `setcap`).
+Apply this to every service by default; relax only with a comment explaining why (e.g. a third-party image whose binary needs file capabilities can't run with `no-new-privileges` — say so on that line).
 
 ```yaml
     read_only: true
@@ -157,6 +165,24 @@ If they drift, the same image runs as different users in each environment and fi
 
 **Third-party images set their own UID** — you don't own their Dockerfile, so use the UID that image ships and document it: `postgres` runs as `999`, `mariadb` as a `mysql` user, linuxserver images take `PUID`/`PGID` (commonly `1000`) via env. Match *that* image's expectation, not your app's `65532`.
 
+## Two modes: the production image and the develop image
+
+Run both from one file, selected by profile, so the same compose answers "does the real image
+work under cluster constraints?" and "give me hot reload":
+
+| Service | Builds | Profile | Task |
+|---|---|---|---|
+| `app` | `target: production` | (default) | `task run:compose` — read-only rootfs, non-root, the image CI ships |
+| `app-dev` | `target: develop` | `dev` | `task watch:compose` — `docker compose --profile dev up --watch app-dev` |
+
+Share what must not differ with YAML anchors (`x-runtime-env: &runtime-env`, `x-ports: &ports`)
+— the secret paths, `*_FILE` env and ports — so the two can't drift. Both publish the same host
+ports, so run one at a time. The develop service gets named volumes for the build cache it must
+write (`target/`, the package-manager cache), dropped by `task stop:compose` (`down --volumes`).
+
+The tasks depend on the secrets task (`deps: [pull:secrets]` or `generate:secrets`): compose
+resolves `secrets: file:` at parse time, so a fresh clone otherwise fails before anything runs.
+
 ## Canonical example
 
 One app (built from the `dockerfile` skill's `develop` target) plus its database — every pattern above in context:
@@ -165,6 +191,8 @@ One app (built from the `dockerfile` skill's `develop` target) plus its database
 name: myapp
 
 secrets:
+  db_username:
+    file: ./secrets/db/username
   db_password:
     file: ./secrets/db/password
 
@@ -195,9 +223,11 @@ services:
         condition: service_healthy
     environment:
       - DB_HOST=db
-      - DB_USERNAME=myapp
-      - DB_PASSWORD_FILE=/var/run/secrets/db/password  # *_FILE, not a literal
-    secrets:
+      - DB_USERNAME_FILE=/var/run/secrets/db/username  # *_FILE, not a literal
+      - DB_PASSWORD_FILE=/var/run/secrets/db/password
+    secrets: &db_secrets
+      - source: db_username
+        target: /var/run/secrets/db/username
       - source: db_password
         target: /var/run/secrets/db/password
     volumes:
@@ -225,18 +255,16 @@ services:
     security_opt: [no-new-privileges:true]
     networks: [backend]              # never published to the host
     environment:
-      - POSTGRES_USER=myapp
-      - POSTGRES_DB=myapp
+      - POSTGRES_USER_FILE=/var/run/secrets/db/username  # the image reads *_FILE natively
       - POSTGRES_PASSWORD_FILE=/var/run/secrets/db/password
-    secrets:
-      - source: db_password
-        target: /var/run/secrets/db/password
+      - POSTGRES_DB=myapp                                 # a name, not a credential
+    secrets: *db_secrets
     volumes:
       - db_data:/var/lib/postgresql/data
     expose:
       - 5432                          # reachable on backend net only, not the host
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U myapp"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$(cat /var/run/secrets/db/username)\" -d myapp"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -287,7 +315,7 @@ on a fresh clone `docker compose config` fails with `no such file or directory` 
 runs. The order is always:
 
 ```bash
-task secrets:pull                     # or devbox shell entry — populates ./secrets/<block>/<key>
+task pull:secrets                     # or generate:secrets — populates ./secrets/<block>/<key>
 docker compose config                 # parse + interpolate; catches schema and ${VAR} errors
 docker compose up -d
 docker compose ps                     # confirm State=running / healthy
@@ -302,7 +330,7 @@ Two failures worth checking for explicitly, because both hide on macOS and appea
 - **Permission denied reading the secret.** Compose bind-mounts the secret file preserving the
   host's ownership and mode — the long-syntax `uid`/`gid`/`mode` keys are swarm-only and are
   ignored by `docker compose`. A `0600` file owned by your uid is unreadable to `65532`. The
-  `secrets` skill's `task secrets:pull` writes `0644` files inside a `0700` directory for exactly
+  `secrets` skill's `task pull:secrets` writes `0644` files inside a `0700` directory for exactly
   this reason: the directory keeps other host users out, and the daemon (root) performs the bind
   mount, so the container never traverses it. Docker Desktop's VirtioFS remaps ownership and hides
   the bug, which is why it only ever bites on a Linux host or in CI. Fix the mode, never loosen
@@ -325,6 +353,6 @@ Both consume the `dockerfile` skill's `develop` stage, so the image is identical
 | `dockerfile` | No `Dockerfile`, or it lacks a `develop` stage for compose to build |
 | `helm` | The service deploys to Kubernetes — port the volumes/secrets to chart values and ExternalSecret |
 | `skaffold` | The team also needs a real-cluster local loop against the chart |
-| `devbox` | Secret files should be populated from Vault on shell entry (`devbox` init) |
+| `taskfile` | No `run:compose` / `watch:compose` tasks, or they don't depend on the secrets task |
 
 Ask as a single grouped question — not mid-task, not separately for each.

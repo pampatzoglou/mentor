@@ -5,11 +5,11 @@
 - [Standard matrix](#standard-matrix)
 - [Render check](#render-check)
 - [Third-axis matrix (when applicable)](#third-axis-matrix-when-applicable)
-- [Canonical Kubernetes ci.yaml](#canonical-kubernetes-ciyaml)
+- [Canonical Kubernetes audit.yaml](#canonical-kubernetes-audityaml)
 - [Branch protection](#branch-protection)
 - [Common Kubernetes CI failures](#common-kubernetes-ci-failures)
 
-Companion to `SKILL.md` (foundations: core pattern, security, matrix, caching). This file covers **PR-time** CI for repos that deploy Helm charts — lint, template, and audit run as a matrix over environments. For the **merge-time** deploy half (promoting image tags into a GitOps repo) see `cross-repo-promotion.md`.
+Companion to `SKILL.md` (foundations: core pattern, security, matrix, caching). This file covers **PR-time** CI for repos that deploy Helm charts — lint, template, and audit run as a matrix over environments. For the **merge-time** half (building and promoting images) see `delivery.md`, or `cross-repo-promotion.md` when a separate GitOps repo holds the charts.
 
 ## Standard matrix
 
@@ -54,10 +54,10 @@ steps:
   - run: task template:${{ matrix.env }} CHAIN=${{ matrix.chain }}
 ```
 
-## Canonical Kubernetes ci.yaml
+## Canonical Kubernetes audit.yaml
 
 ```yaml
-name: CI
+name: Audit
 
 on:
   pull_request:
@@ -86,7 +86,8 @@ jobs:
       - uses: ./.github/actions/setup-tools
         with:
           helm: "true"
-      - run: task lint:${{ matrix.env }}
+          kubeconform: "true"
+      - run: task lint:${{ matrix.env }}     # helm lint + kubeconform, ApplicationSets too
 
   template-charts:
     name: template (${{ matrix.env }})
@@ -136,7 +137,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-tools
-      - run: task test
+      - run: task test:unit
 ```
 
 ## Branch protection

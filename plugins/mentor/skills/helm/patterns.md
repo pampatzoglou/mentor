@@ -3,6 +3,7 @@
 ## Contents
 
 - [Image construction](#image-construction)
+- [Helm tests](#helm-tests)
 - [ExternalSecret toggle pattern](#externalsecret-toggle-pattern)
 - [Credential file mounts](#credential-file-mounts)
 - [extraObjects — arbitrary manifest escape hatch](#extraobjects--arbitrary-manifest-escape-hatch)
@@ -46,6 +47,7 @@ image:
   repository: ""
   tag: ""                # e.g., "v1.4.2" or commit SHA
   digest: ""             # e.g., "sha256:abc123..." — takes precedence when set
+  requireDigest: false   # true in prod/values.yaml — no digest, no render
   pullPolicy: IfNotPresent
 ```
 
@@ -58,6 +60,8 @@ Add an image helper to `_helpers.tpl`:
 {{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
 {{- if .Values.image.digest -}}
   {{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
+{{- else if .Values.image.requireDigest -}}
+  {{- fail "image.digest is required here (image.requireDigest) — promote a built image" -}}
 {{- else -}}
   {{- printf "%s:%s" .Values.image.repository $tag -}}
 {{- end -}}
@@ -75,6 +79,17 @@ Rendered output examples:
 - Tag only: `ghcr.io/example/myapp:v1.4.2`
 - Tag + digest: `ghcr.io/example/myapp:v1.4.2@sha256:abc123...`
 - Digest only (tag empty): `ghcr.io/example/myapp:1.0.0@sha256:abc123...` (falls back to `appVersion`)
+
+---
+
+## Helm tests
+
+`templates/tests/` holds pods annotated `helm.sh/hook: test` that call the release from inside
+the cluster — the Service answers, metrics are exposed, one real request round-trips. They run
+against the local kind release (`task test:chart` → `helm test <release> --kube-context
+kind-<c> --logs`), not in ArgoCD. Give them `app.kubernetes.io/component: test` and
+`helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded`, so a failed pod stays for its
+logs. They follow the same securityContext as the workload — restricted PSA applies to them too.
 
 ---
 

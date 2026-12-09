@@ -9,7 +9,7 @@ version: '3'
 # `fmt` rewrites files, so CI runs `fmt:check` instead. `audit` is the full
 # pre-merge gate; `scan` is the security-scan step it calls.
 #
-# MUTATING tasks (run manually after reviewing the plan):
+# MUTATING tasks (prompt first; CI passes --yes):
 #   apply:<env>, destroy:<env>
 #
 # Bare `plan` iterates all environments: dev → staging → prod.
@@ -157,18 +157,21 @@ tasks:
 
   apply:dev:
     desc: Apply changes for dev (run plan:dev first)
+    prompt: 'Apply the saved plan to dev?'
     cmds:
       - task: _apply
         vars: { TF_ENV: dev }
 
   apply:staging:
     desc: Apply changes for staging (run plan:staging first)
+    prompt: 'Apply the saved plan to staging?'
     cmds:
       - task: _apply
         vars: { TF_ENV: staging }
 
   apply:prod:
     desc: Apply changes for production (run plan:prod first)
+    prompt: 'Apply the saved plan to prod?'
     cmds:
       - task: _apply
         vars: { TF_ENV: prod }
@@ -207,6 +210,13 @@ tasks:
     cmds:
       - task: _destroy
         vars: { TF_ENV: prod }
+
+  install:hooks:
+    desc: Install the git pre-commit hook from .pre-commit-config.yaml
+    status:
+      - grep -q pre-commit "$(git rev-parse --git-path hooks/pre-commit)"
+    cmds:
+      - pre-commit install
 
   _destroy:
     internal: true

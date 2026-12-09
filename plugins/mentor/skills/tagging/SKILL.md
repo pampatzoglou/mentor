@@ -118,7 +118,7 @@ metadata:
     app.kubernetes.io/instance: api-prod    # <- release name
     app.kubernetes.io/component: worker     # <- component (required per helm/patterns.md)
     app.kubernetes.io/part-of: payments     # <- app
-    app.kubernetes.io/version: "2.3.1"      # <- version   (labels only, never selectors)
+    app.kubernetes.io/version: "2.3.1"      # <- version   (from .Chart.AppVersion / the image tag, never typed; labels only, never selectors)
     app.kubernetes.io/managed-by: Helm      # <- managed-by (set by .Release.Service)
     team: platform                          # <- no upstream equivalent
     environment: prod                       # <- no upstream equivalent, set per env overlay
@@ -190,12 +190,20 @@ managed-by=terraform
 Combine standard `org.opencontainers.image.*` labels with the canonical keys. Set these in CI from the build context, not hardcoded in the Dockerfile — `environment` in particular is not a property of an image:
 
 ```dockerfile
-LABEL org.opencontainers.image.title="payments-api"
-LABEL org.opencontainers.image.version="2.3.1"
-LABEL org.opencontainers.image.source="https://github.com/company/payments"
-LABEL app="payments"
-LABEL service="api"
-LABEL component="worker"
+# Static — true of every build of this Dockerfile
+LABEL org.opencontainers.image.title="payments-api" \
+      org.opencontainers.image.source="https://github.com/company/payments" \
+      app="payments" \
+      service="api" \
+      component="worker"
+```
+
+```bash
+# Volatile — added by CI at build time (docker/metadata-action generates the same set)
+docker buildx build \
+  --label org.opencontainers.image.version="$VERSION" \
+  --label org.opencontainers.image.revision="$GITHUB_SHA" \
+  --label org.opencontainers.image.created="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
 ```
 
 One image is promoted across environments, so **never bake `environment` into an image label** — that's what makes the artifact non-promotable.
@@ -229,7 +237,7 @@ metadata:
 Path structure carries identity; metadata carries the rest:
 
 ```
-kv/prod/payments/
+secret/payments/prod      # the `secrets` skill owns the path convention
 
 metadata:
   app=payments
@@ -256,7 +264,7 @@ OpenTelemetry has its own semantic-convention names for the same concepts — ma
 |---|---|
 | `service` | `service.name` |
 | `app` (as namespace) | `service.namespace` |
-| `component` | `service.instance.id` scope, or a custom attribute |
+| `component` | a custom attribute (`<org>.component`) — `service.instance.id` identifies one running instance, not a component |
 | `environment` | `deployment.environment.name` |
 | `version` | `service.version` |
 | `region` | `cloud.region` |

@@ -1,6 +1,6 @@
 ---
 name: argo-applicationset
-description: 'Author ArgoCD ApplicationSets for service repos: Go template syntax, matrix generators (apps × envs, apps × variants), values file layering, managedNamespaceMetadata labels, sync waves, singleton vs variant split, and the app-of-apps connection. Use when adding or editing an ApplicationSet or app-of-apps manifest, adding an environment or variant to a GitOps repo, or debugging generator output. Triggers on ApplicationSet, "matrix generator", goTemplate, "app of apps", "add an environment".'
+description: 'Author ArgoCD ApplicationSets for service repos: Go template syntax, matrix generators (apps × envs, apps × variants), per-env revision pins (dev tracks main, prod pinned to a commit), cluster selection, digest pinning via templatePatch, values file layering, managedNamespaceMetadata labels, singleton vs variant split, and the app-of-apps connection. Use when adding or editing an ApplicationSet or app-of-apps manifest, adding an environment or variant to a GitOps repo, or debugging generator output. Triggers on ApplicationSet, "matrix generator", goTemplate, "app of apps", "add an environment".'
 license: Apache-2.0
 metadata:
   requires: helm kubernetes
@@ -44,24 +44,26 @@ Split when a meaningful subset of services has no variant axis (e.g., a manageme
 
 ## Go templates — always
 
-Go template syntax here is used for field substitution in ApplicationSet generator output (variable references like `{{ .app }}`, `{{ .env }}`). For Helm chart template patterns (conditionals, named helpers, `toYaml`) see the `helm` skill.
-
-Use `goTemplate: true` on every ApplicationSet. The legacy `{{app}}` syntax is deprecated and less expressive.
-
 ```yaml
 spec:
   goTemplate: true
   goTemplateOptions:
-    - missingkey=default   # missing keys render as empty string, not an error
+    - missingkey=error     # a typo'd or missing key fails generation instead of rendering "<no value>"
 ```
 
-With Go templates, fields use `{{ .fieldName }}` instead of `{{fieldName}}`.
+`missingkey=default` does **not** render an empty string: Go prints `<no value>`, so a missing
+key quietly becomes part of an Application name or a value file path. With `error`, keys that
+only some elements carry (`digests`, `variant`) are read with `hasKey`:
+`{{- if hasKey . "digests" }}`.
+
+For Helm chart templating (conditionals, helpers, `toYaml`) see the `helm` skill.
 
 ## Generator patterns
 
 ### Pattern A — apps × envs
 
-One Application per service per environment:
+One Application per service per environment. **The env element carries what differs per
+environment** — its revision, and where it deploys:
 
 ```yaml
 generators:
@@ -71,18 +73,45 @@ generators:
             elements:
               - app: api
                 namespace: backend
-                wave: "10"
               - app: worker
                 namespace: backend
-                wave: "10"
         - list:
             elements:
               - env: dev
+                cluster: dev
+                revision: main                                       # dev tracks main
               - env: prod
+                cluster: prod
+                revision: 8b7466b6af927a2944fe2cf71295e556d5c76bf6   # prod is pinned
 ```
 
-Template name: `{{ .app }}-{{ .env }}`  
-Values: `{{ .env }}/values.yaml`
+Template name: `{{ .app }}-{{ .env }}`, values: `{{ .env }}/values.yaml`,
+`targetRevision: "{{ .revision }}"`.
+
+**Selecting the cluster.** Two shapes, pick by how ArgoCD is deployed:
+
+| ArgoCD topology | Generator | Destination |
+|---|---|---|
+| One ArgoCD manages every cluster | `cluster: <name>` in the env element | `destination.name: "{{ .cluster }}"` |
+| One ArgoCD per cluster | add a `clusters` generator matching the local cluster's `environment` label to `{{ .env }}` | `destination.server: https://kubernetes.default.svc` |
+
+```yaml
+# One ArgoCD per cluster: only the env matching this cluster's label generates anything.
+generators:
+  - matrix:
+      generators:
+        - matrix:
+            generators:
+              - list: { elements: [ { app: api, namespace: backend } ] }
+              - list:
+                  elements:
+                    - { env: dev, revision: main }
+                    - { env: prod, revision: <40-char sha> }
+        - clusters:
+            selector:
+              matchLabels:
+                environment: "{{ .env }}"
+```
 
 ### Pattern B — apps × second axis (variant)
 
@@ -95,9 +124,7 @@ generators:
         - list:
             elements:
               - app: data-processor
-                wave: "10"
               - app: api-gateway
-                wave: "10"
         - list:
             elements:
               - variant: us-east
@@ -120,55 +147,39 @@ generators:
       elements:
         - app: management-console
           namespace: platform
-          wave: "5"
         - app: metrics-exporter
           namespace: monitoring
-          wave: "5"
 ```
 
 Template name: `{{ .app }}`
 
-### Combining patterns in one file
+### Variant and singleton services
 
-Use multiple top-level generator entries (ArgoCD merges their outputs) to handle mixed topologies — some services vary by a second axis, others don't:
-
-```yaml
-generators:
-  - matrix:                      # variant services
-      generators:
-        - list:
-            elements:
-              - app: data-processor
-                wave: "10"
-        - list:
-            elements:
-              - variant: us-east
-              - variant: eu-west
-  - list:                        # singletons alongside
-      elements:
-        - app: management-console
-          namespace: platform
-          wave: "5"
-```
+All elements of one ApplicationSet share one `template`, so a singleton (no `env`, no `variant`)
+can't sit in a generator whose template names `{{ .env }}` — with `missingkey=error` generation
+fails, with `default` it silently produces `<no value>`. Put singletons in their own
+`singletons.yaml`.
 
 ## Canonical ApplicationSet template
 
 ```yaml
+# <project> services × environments. Synced from deploy/argo/ by the platform app-of-apps.
+#   dev   chart and values from main
+#   prod  chart, values and image digest from one pinned commit — moved by the production
+#         workflow (github-actions/delivery.md), or by hand to roll back.
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
 metadata:
   name: <project>-apps
   namespace: argocd
   annotations:
-    argocd.argoproj.io/refresh: hard
     description: "One-line description of what this ApplicationSet manages"
   labels:
     owner: <team>
-    argocd.argoproj.io/instance: <project>   # groups apps in ArgoCD UI
 spec:
   goTemplate: true
   goTemplateOptions:
-    - missingkey=default
+    - missingkey=error
 
   generators:
     - matrix:
@@ -177,70 +188,99 @@ spec:
               elements:
                 - app: my-service
                   namespace: backend
-                  wave: "10"
           - list:
               elements:
                 - env: dev
+                  cluster: dev
+                  revision: main
                 - env: prod
+                  cluster: prod
+                  revision: <full 40-char sha>      # written by release:prod
 
   template:
     metadata:
       name: "{{ .app }}-{{ .env }}"
-      annotations:
-        argocd.argoproj.io/sync-wave: "{{ .wave }}"
-        argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
-        argocd.argoproj.io/wave-verification: "true"
       labels:
-        argocd.argoproj.io/instance: <project>
         owner: <team>
+        app.kubernetes.io/part-of: <project>
+        env: "{{ .env }}"
     spec:
       project: default
       source:
         repoURL: https://github.com/<org>/<repo>
-        targetRevision: <branch>            # see targetRevision section below
+        targetRevision: "{{ .revision }}"
         path: "deploy/charts/{{ .app }}"
         helm:
-          releaseName: "{{ .app }}-{{ .env }}"
+          releaseName: "{{ .app }}"         # see Naming — depends on cluster topology
           valueFiles:
             - values.yaml
             - defaults/values.yaml
             - "{{ .env }}/values.yaml"
           ignoreMissingValueFiles: true
       destination:
-        name: local                         # or server: https://kubernetes.default.svc
+        name: "{{ .cluster }}"
         namespace: "{{ .namespace }}"
       syncPolicy:
-        automated: {}
+        automated: {}                       # prune and selfHeal stay false
         managedNamespaceMetadata:
           labels:
             owner: <team>
-            audit.kubernetes.io/enabled: "true"
-            backup.velero.io/backup: "true"
-            pod-security.kubernetes.io/audit: restricted
             pod-security.kubernetes.io/enforce: restricted
             pod-security.kubernetes.io/enforce-version: latest
+            pod-security.kubernetes.io/audit: restricted
             pod-security.kubernetes.io/warn: restricted
             pod-security.kubernetes.io/warn-version: latest
-            policies.kyverno.io/enforce: "false"
-            quota.kubernetes.io/enforced: "false"
-            monitoring: "true"
         syncOptions:
           - Validate=true
           - CreateNamespace=true
           - ApplyOutOfSyncOnly=true
           - ServerSideApply=true
-          - Wait=true
+          - SkipDryRunOnMissingResource=true   # CRs whose CRD the same sync installs
 ```
+
+Don't set `argocd.argoproj.io/instance` by hand on the ApplicationSet or the generated
+Applications: it is ArgoCD's default resource-tracking label, and a hand-set value makes the
+parent app-of-apps claim (or disown) resources it doesn't own. Group in the UI with your own
+label (`app.kubernetes.io/part-of`). Likewise leave `argocd.argoproj.io/refresh` out of git —
+ArgoCD removes it after acting on it, which reads as perpetual drift on the parent.
+
+### Pinning prod images by digest
+
+When prod images are pinned in the ApplicationSet rather than in `prod/values.yaml` (several
+services promoted together), carry them on the prod element and patch them in as Helm
+parameters, which override value files:
+
+```yaml
+                - env: prod
+                  cluster: prod
+                  revision: <40-char sha>
+                  digests:
+                    order-service: sha256:…
+                    payment-service: sha256:…
+  templatePatch: |
+    {{- if hasKey . "digests" }}
+    spec:
+      source:
+        helm:
+          parameters:
+            - name: image.digest
+              value: {{ index .digests .app | quote }}
+    {{- end }}
+```
+
+With `image.requireDigest: true` in `prod/values.yaml` (`helm` skill), a service whose digest is
+empty fails to render instead of running a floating tag.
 
 ## targetRevision
 
-| Strategy | When to use |
+| Strategy | When |
 |---|---|
-| Static branch (`main`, `deploy`) | Service repo where CI pushes image tag updates to a deploy branch |
-| `HEAD` | Same-repo GitOps where the branch is the source of truth |
-| Cluster label (`{{ index .metadata.labels "targetRevision" }}`) | Platform/multi-cluster repos where different clusters track different revisions |
+| **Per-env `revision` in the env element** (default) | dev `main`, prod a full commit SHA moved by `release:prod`. A full SHA can never resolve to a branch or tag |
+| `HEAD` / `main` for every env | Only when every environment really should follow `main` unreviewed |
+| Cluster label (`{{ index .metadata.labels "targetRevision" }}`) | Platform repos where clusters, not apps, choose the revision |
 
-The `deploy` branch strategy is common: `main`/`develop` holds application source and `deploy` holds CI-updated values (image tags). ArgoCD watches `deploy`.
+A separate `deploy` branch holding CI-written values is the older shape; the pinned-revision
+model replaces it — the history of what ran in prod is the history of one field.
 
 ## Values file wiring
 
@@ -270,30 +310,27 @@ ignoreMissingValueFiles: true
 | Pattern | Template name | releaseName |
 |---|---|---|
 | service only | `{{ .app }}` | `{{ .app }}` |
-| service + env | `{{ .app }}-{{ .env }}` | `{{ .app }}-{{ .env }}` |
+| service + env | `{{ .app }}-{{ .env }}` | `{{ .app }}` when each env is its own cluster; `{{ .app }}-{{ .env }}` when envs share one |
 | variant + service | `{{ .variant }}-{{ .app }}` | `{{ .app }}-{{ .variant }}` |
 | variant + service + env | `{{ .variant }}-{{ .app }}-{{ .env }}` | `{{ .app }}-{{ .variant }}-{{ .env }}` |
 
-Application names must be unique across the cluster — include enough dimensions in the name to guarantee uniqueness. `releaseName` must be stable: changing it recreates all Helm-managed resources.
+Application names must be unique within the ArgoCD instance — include enough dimensions to guarantee it. `releaseName` becomes the Service name other services call and the prefix of every resource, so with one env per cluster keep it the bare app name; with several envs in one cluster it must carry the env. It must be stable: changing it recreates all Helm-managed resources.
 
-## Sync waves
+## Ordering between Applications
 
-Add a `wave` field to each list element and reference it in the template annotation. Waves order creation within a sync operation:
+`argocd.argoproj.io/sync-wave` orders **resources within one sync**. Applications generated by an
+ApplicationSet are created by the ApplicationSet controller, not synced as resources of a parent,
+so a wave annotation on them orders nothing. When one app must be up before another:
 
-```yaml
-elements:
-  - app: schema-migrator     # must complete before the app starts
-    namespace: backend
-    wave: "0"
-  - app: api
-    namespace: backend
-    wave: "10"
-  - app: worker
-    namespace: backend
-    wave: "10"
-```
+- Put the ordered pieces in **one chart** and use waves or hooks inside it (a migration Job as a
+  `PreSync` hook is the common case).
+- Make the dependent service tolerate its dependency starting later (retries, readiness) —
+  usually the right answer anyway.
+- For staged rollouts across Applications, the ApplicationSet's progressive sync
+  (`strategy: RollingSync`) is the mechanism, not waves.
 
-Negative waves run before the default (wave 0). Use them for CRDs, operators, and namespaces that downstream resources depend on.
+Waves inside a chart, and on the ApplicationSets the platform app-of-apps syncs, behave as
+documented: negative waves for CRDs, operators and namespaces.
 
 ## managedNamespaceMetadata — standard labels
 
@@ -313,10 +350,11 @@ managedNamespaceMetadata:
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
     pod-security.kubernetes.io/warn-version: latest
-    # Policy gates — off by default, enabled selectively:
-    policies.kyverno.io/enforce: "false"
-    quota.kubernetes.io/enforced: "false"
 ```
+
+Add the platform's own namespace labels (backup, monitoring, mesh injection, policy opt-ins)
+from its conventions; prefer the platform's domain over `*.kubernetes.io/`, which is reserved for
+Kubernetes itself.
 
 `privileged` PSA only for system-level DaemonSets (CNI, CSI, monitoring agents). Everything else uses `restricted`.
 
@@ -329,18 +367,16 @@ syncPolicy:
     - Validate=true
     - CreateNamespace=true
     - ApplyOutOfSyncOnly=true    # only sync resources that are out of sync
-    - ServerSideApply=true       # required for large CRDs and field managers
-    - Wait=true                  # wait for resources to be healthy before next wave
+    - ServerSideApply=true       # large CRDs and field managers
+    - SkipDryRunOnMissingResource=true
 ```
 
-**`prune: false`** (the default) — do not auto-delete resources removed from Git. Prevents accidental data loss. Set explicitly to `true` only for stateless resources you are certain about.
+**`prune: false`** (the default) — resources removed from git are not deleted automatically.
+Set `true` only for stateless resources you are certain about.
 
-**`SkipDryRunOnMissingResource=true`** belongs on the Application annotation, not in syncOptions:
-
-```yaml
-annotations:
-  argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
-```
+`SkipDryRunOnMissingResource` goes in `syncOptions` so it covers every resource of the generated
+Application. As an `argocd.argoproj.io/sync-options` annotation it applies to the object carrying
+it — on the Application, that is the parent's sync of the Application CR, not its contents.
 
 ## ignoreDifferences
 
@@ -370,12 +406,14 @@ Common candidates: PVC annotations (storage controllers), webhook caBundle (cert
 5. Wire `valueFiles` to match exactly what `task template:<env>` uses
 6. Set `namespace` per element or derive it with a Go template expression
 7. Choose `targetRevision` strategy
-8. Verify with: `argocd appset generate deploy/argo/applicationset.yaml` (dry-run, no cluster needed)
+8. Verify: `kubeconform` it in `task lint:<env>` (`taskfile/helm-tasks.md`), and `argocd appset generate deploy/argo/applicationset.yaml` (talks to the ArgoCD server, creates nothing)
 9. Commit and confirm ArgoCD picks up the ApplicationSet from `deploy/argo/`
 
 ## Checklist
 
-- [ ] `goTemplate: true` and `missingkey=default` on every ApplicationSet
+- [ ] `goTemplate: true` and `missingkey=error`; optional element keys read with `hasKey`
+- [ ] Each env element carries its `revision`; prod's is a full 40-char SHA
+- [ ] prod images pinned by digest (in `prod/values.yaml` or the `digests` patch), never a floating tag
 - [ ] Application names are unique across the cluster (include all variant dimensions)
 - [ ] `releaseName` is stable and matches the Helm convention
 - [ ] `valueFiles` order matches `task template:<env>` exactly
@@ -384,7 +422,7 @@ Common candidates: PVC annotations (storage controllers), webhook caBundle (cert
 - [ ] PSA profile is appropriate (`restricted` for services, `privileged` only for system components)
 - [ ] `prune` is explicitly set (or intentionally left as default false)
 - [ ] `description` annotation is present and meaningful
-- [ ] `argocd.argoproj.io/instance` label is consistent across all ApplicationSets in this project
+- [ ] No hand-set `argocd.argoproj.io/instance` label or `refresh` annotation in git
 
 ## Companion skills — offer after completing
 
@@ -392,4 +430,4 @@ Common candidates: PVC annotations (storage controllers), webhook caBundle (cert
 |-------|-----------|
 | `helm` | Chart in `deploy/charts/<app>/` is missing or incomplete |
 | `kubernetes` | Resource standards (security context, probes, limits) not yet applied to charts |
-| `ci` | No CI workflow updating image tags in values files and pushing to the deploy branch |
+| `ci` | No workflow builds the image on `main` and promotes it (`github-actions/delivery.md`) |

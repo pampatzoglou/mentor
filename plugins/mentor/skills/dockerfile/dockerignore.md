@@ -1,79 +1,108 @@
-# .dockerignore template
+# .dockerignore
 
-The `.dockerignore` applies to the entire build context. Since stages use explicit `COPY` commands (never `COPY . .`), the `.dockerignore` serves two purposes:
-1. **Speed** — exclude large generated directories that slow context transfer.
-2. **Security** — prevent secrets from entering the context even accidentally.
+## Contents
+
+- [Placement](#placement)
+- [How patterns match](#how-patterns-match)
+- [Template](#template)
+
+Every Dockerfile gets a `.dockerignore`. Since stages use explicit `COPY` commands (never
+`COPY . .`), it serves two purposes:
+
+1. **Speed** — large generated directories never cross into the build context.
+2. **Security** — secrets can't enter the context even by accident.
+
+## Placement
+
+The file lives at the **root of the build context**, and the build context is the service's own
+directory:
+
+| Layout | Context | `.dockerignore` |
+|---|---|---|
+| Single service | `.` | `/.dockerignore` |
+| Monorepo | `services/<svc>/` | `services/<svc>/.dockerignore` — one per service |
+| A service that must copy shared code from the repo root | `.` | `services/<svc>/Dockerfile.dockerignore` next to its Dockerfile (BuildKit reads `<Dockerfile>.dockerignore` first) — never one root file for all services |
+
+Keep the context at the service directory whenever possible: the context is then small by
+construction, and the service's ignore file only names that service's language.
+
+## How patterns match
+
+Unlike `.gitignore`, patterns match **from the context root only**. `.env` excludes `./.env`,
+not `./config/.env` — prefix `**/` for any depth. There are no trailing comments either: a `#`
+after a pattern becomes part of it.
+
+## Template
+
+A menu, not a file to paste — keep only the sections that apply to this service:
 
 ```dockerignore
-# Version control
+# Build context: this directory. Patterns match from the context root only; **/ makes them
+# match at any depth (.gitignore does that implicitly, .dockerignore does not).
+
+# VCS and ignore files, at any depth
 .git
-.gitignore
+**/.gitignore
+.dockerignore
+Dockerfile
 
-# IDE and editor state
-.vscode
+# Editor / OS
+**/.DS_Store
 .idea
-*.swp
-*.swo
-.DS_Store
+.vscode
+**/*.swp
 
-# Environment files and local secret material — never let these into the context
-.env
-.env.*
-*.env
-.envrc
-secrets/                  # the `secrets` skill's local Vault pull lands here
-*.pem
-*.key
+# Local secrets — never in the context
+secrets
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
 !.env.example
-!.env.sample
 
-# Generated build artifacts (the Dockerfile rebuilds these)
+# Generated — the build stage reinstalls and recompiles
 # Go
-bin/
-# Node
-node_modules/
-dist/
-.next/
-out/
+bin
+# Node / TypeScript
+node_modules
+dist
+coverage
 # Python
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-venv/
-dist/
-*.egg-info/
-# Rust
-target/
-# Java
-target/
-*.jar
-*.war
-build/
+**/__pycache__
+.venv
+.pytest_cache
+# Rust / JVM
+target
+build
+.gradle
 
-# Local dev tooling (not needed inside the image)
+# Local dev tooling — not part of the image
+# (chart is the symlink to deploy/charts/<svc> in a monorepo)
+chart
+skaffold.yaml
+Taskfile.yaml
+compose.yaml
 devbox.json
 devbox.lock
-.devbox/
-Taskfile.yaml
-Taskfile.yml
-skaffold.yaml
-docker-compose*.yaml
-.github/
-
-# Test output and coverage
-coverage/
-*.coverprofile
-htmlcov/
-.pytest_cache/
-.nyc_output/
+.devbox
 
 # Docs
-docs/
 *.md
-!README.md
 ```
 
-**The block above is a menu, not a file to paste.** It lists every language's artifacts; the `.dockerignore` you emit keeps only the sections that apply to *this* project. A Go service has no `node_modules/` or `.venv/` to exclude, so those lines are noise that makes the real entries harder to review.
+**Keep it lean.** Exclude what exists in the context and is large or sensitive; a Go service
+has no `node_modules` to exclude, and listing it makes the real entries harder to review.
 
-**Keep the file lean.** Only exclude things that exist in directories being COPY-ed or that are large enough to matter for context transfer time. Don't exclude directories the Dockerfile never copies — that's redundant noise.
+**Allowlist instead** when the service copies only a few paths and the context holds a lot
+else:
+
+```dockerignore
+# Everything out, then back in only what the Dockerfile COPYs
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+```
+
+The cost: every new `COPY` source needs a `!` line, or the build fails with "not found".

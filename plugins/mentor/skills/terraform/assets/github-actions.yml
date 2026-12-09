@@ -2,7 +2,7 @@ name: Terraform
 
 # ──────────────────────────────────────────────────────────────────────────
 # Every `run:` delegates to a Taskfile task — see the `github-actions` and
-# `taskfile` skills. Task names follow `action:env` (`plan:dev`, never `dev:plan`).
+# `taskfile` skills. Task names follow `verb:qualifier` (`plan:dev`, never `dev:plan`).
 #
 # Tools come from .github/actions/setup-tools (pinned setup actions), NOT devbox:
 # devbox is the developer environment. Its declared versions are what setup-tools
@@ -128,7 +128,7 @@ jobs:
         run: task plan:dev
 
       - name: Apply
-        run: task apply:dev
+        run: task --yes apply:dev   # apply:<env> prompts; the environment gate is the approval here
 
   apply-prod:
     name: Apply (prod)
@@ -158,4 +158,4 @@ jobs:
         run: task plan:prod
 
       - name: Apply
-        run: task apply:prod
+        run: task --yes apply:prod

@@ -8,9 +8,9 @@ metadata:
 
 # Ansible (fleet provisioning)
 
-Distilled from `provision-server` (pampatzoglou). The repo's own `docs/CONVENTIONS.md`,
-`docs/ANSIBLE.md` and `docs/DEPENDENCIES.md` are authoritative when present; read them first and
-change them in the same change when a rule moves. `patterns.md` (next to this file) holds the
+The repo's own conventions docs (`docs/CONVENTIONS.md` and similar) are authoritative when
+present: read them first, and update them in the same change when a rule moves. Where docs and
+`ansible.cfg` / `Taskfile.yml` disagree, the config is what runs — trust it and fix the docs. `patterns.md` (next to this file) holds the
 copy-paste task blocks for every integration.
 
 ## Operational boundary
@@ -19,7 +19,7 @@ copy-paste task blocks for every integration.
   `task check -- --limit <host>` (dry run + diff), `task verify` (read-only health checks),
   `task ping`.
 - ⚠️ Ask first: `task provision`, any `ansible-playbook` without `--check`, `task tf:apply`,
-  `task packer:build`. These change real hosts (the NAS holds the only copy of some data).
+  `task packer:build`. These change real hosts, some of which may hold the only copy of their data.
 - Prefer `task` targets over raw `ansible-playbook`; they pin the inventory directory and run
   `task deps` (collections into `.ansible/collections`). Extra args go after `--`.
 
@@ -88,8 +88,8 @@ handlers/main.yml
 templates/          <r>.service.j2, <r>.alloy.j2, <r>.falco.yaml.j2, <r>.nft.j2,
                     <r>.traefik.yml.j2, <r>.grafana.yaml.j2, <r>.apparmor.j2, logrotate.j2
 files/<r>.rules.yml Prometheus alert rules
-meta/main.yml       galaxy_info (namespace provision, GPL-3.0-only, Ubuntu noble,
-                    min_ansible_version "2.17") + dependencies: [alloy] for most roles
+meta/main.yml       galaxy_info (namespace, the repo's license, supported platforms,
+                    min_ansible_version) + dependencies: [alloy] for most roles
 molecule/default/   molecule.yml, create.yml, destroy.yml, converge.yml, [prepare.yml], verify.yml
 README.md           prose bullets: what it does, off switches, monitoring, ops runbook
 ```
@@ -302,15 +302,3 @@ Collections are pinned in `requirements.yml` (Renovate too).
 - [ ] No secrets in tracked files (`host_vars/<real host>.yml` is git-ignored; still prefer
       vault/`-K` over plaintext `ansible_become_password`).
 - [ ] Docs updated in the same change (role README, docs/ tables, CONVENTIONS if a rule moved).
-
-## Repo-specific notes (provision-server)
-
-- Active playbooks: `default.yml` and `services.yml` (plus the entries it imports). Ignore
-  `sandbox.yml` and anything marked old.
-- Docs may lag the code: `README.md`/`CONVENTIONS.md` still mention
-  `inventories/<env>/terraform.py` and `group_vars/<type>.yml`; the live setup is `inventory/`
-  with `provision_roles` + the constructed `roles.yml` (see `ansible.cfg`, `Taskfile.yml`). Trust
-  `ansible.cfg` and `Taskfile.yml`; fix the docs when you touch them.
-- Terraform (`terraform/modules/<platform>`) creates VMs, waits on cloud-init, runs
-  `default.yml` once via the ansible provider, and registers `ansible_host`s. Packer bakes the
-  base play into the Proxmox template.

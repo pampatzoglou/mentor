@@ -28,7 +28,7 @@ This skill owns the **contract**: where a secret lives, what path it lands on in
 |---|---|---|
 | Chart values credential blocks, `VaultDynamicSecret`/`ExternalSecret` templates | `helm` (`SKILL.md`, `postgres.md`, `kafka.md`, `patterns.md`) | Define the three modes, the mount path, and the `*_FILE` convention those templates implement |
 | `docker-compose.yaml` `secrets:` and `environment:` | `docker-compose` | Require the *same* target path and env var as the chart |
-| Developer shell secret fetch (`init_hook`) | `devbox` | Require the same Vault paths the workload reads in-cluster |
+| Local secret files (`pull:secrets` / `generate:secrets` tasks) | `taskfile` | Require the same Vault paths and the same `<block>/<key>` layout the workload reads in-cluster |
 | Build-time registry credentials (`RUN --mount=type=secret`) | `dockerfile` | Require that no credential ever becomes a layer — see *Build time* below |
 | Terraform consume/persist, state sensitivity | `terraform` (its **Secrets** section) | Define the persist-to-backend rule and the path convention it writes to |
 | `external-secrets` operator install, sync waves, `SecretStore` placement | `kubernetes` (`resource-standards.md`, `conventions.md`) | Nothing — that's cluster plumbing |
@@ -41,7 +41,7 @@ This skill owns the **contract**: where a secret lives, what path it lands on in
 ```
 Vault path                     →  the one source of truth
   ├── in-cluster:  ExternalSecret → k8s Secret → mounted at /var/run/secrets/<block>/<key>
-  └── on a laptop: task secrets:pull → ./secrets/<block>/<key> → mounted at the same path
+  └── on a laptop: task pull:secrets → ./secrets/<block>/<key> → mounted at the same path
                                                                   ▲
                         the app reads <BLOCK>_<KEY>_FILE ─────────┘  identical in both
 ```
@@ -58,7 +58,7 @@ The application only ever knows a **file path from an env var**. It never knows 
 | Dynamic database creds | `database/creds/<role>` | `database/creds/payments-rw` |
 | Dynamic cloud creds | `<cloud>/sts/<role>` | `aws/sts/payments-s3` |
 
-One Vault path per credential block, holding all of that block's keys — not a path per key. Fetch once, extract the keys (see `devbox`'s `init_hook` pattern); a `vault` call per env var is a round-trip per env var.
+One Vault path per credential block, holding all of that block's keys — not a path per key. Fetch once, extract the keys (`pull:secrets` below); a `vault` call per key is a round-trip per key.
 
 `secret/<app>/<env>` puts the environment in the *path*, which is what lets one Vault role per environment be scoped by policy. Don't encode the env in the key names.
 
@@ -167,7 +167,7 @@ Exactly three, in priority order. A chart resolves the first that's enabled; `he
 `./secrets/` is gitignored and populated from **the same Vault paths the cluster reads**, into the same nested layout the chart mounts:
 
 ```sh
-# task secrets:pull
+# task pull:secrets
 set -euo pipefail
 mkdir -p secrets/db && chmod 700 secrets secrets/db
 creds=$(vault kv get -format=json secret/myapp/dev)
@@ -211,7 +211,32 @@ Two things that break parity, both easy to miss:
 - **A flat compose target** (`/run/secrets/db_password`) — the env var then differs between dev and prod, which is the exact failure this convention exists to prevent.
 - **A different Vault path for dev** — if the laptop reads `secret/myapp/local` and the cluster reads `secret/myapp/dev`, the key names drift silently and nothing catches it until prod.
 
-Secrets stay in files and in the shell env only; nothing is written to a committed file, and nothing is `echo`ed. See `devbox` for why the fetch lives in `init_hook` rather than a task, and let the fetch fail open so an unreachable Vault doesn't block shell entry.
+Secrets stay in gitignored files; nothing is written to a committed file, exported into the
+developer's shell, or `echo`ed. The fetch is a task that local runs depend on
+(`deps: [pull:secrets]` on `run`, `run:compose`, `watch:compose`) — not a shell-entry hook, so
+an unreachable Vault fails the one command that needed it, with its error, and nothing else.
+
+### Before a Vault path exists: `generate:secrets`
+
+A new service often has no Vault path yet. Generate a random local value in the **same layout**
+instead of hardcoding one, so the code path is already the final one:
+
+```yaml
+generate:secrets:
+  desc: Generate a random local value in ./secrets/<block>/<key> if none exists
+  # Stand-in until a Vault path exists; then this becomes pull:secrets from that path.
+  status:
+    - test -s secrets/hash/pepper
+  cmds:
+    - mkdir -p secrets/hash
+    - chmod 700 secrets secrets/hash
+    - head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > secrets/hash/pepper
+    - chmod 644 secrets/hash/pepper
+```
+
+`status:` makes it idempotent — the value survives restarts until deleted. Use it only for
+secrets the service itself defines (a pepper, a signing key); a credential for something else
+(a database) comes from that thing, never from a random local value.
 
 ## Build time
 
@@ -260,7 +285,7 @@ Rotation is the backend's job, not a deploy step. Wire Vault TTLs or the backend
 
 - `external-secrets` re-syncs on its `refreshInterval` (`1h` is a reasonable default).
 - **Reloader** (`reloader.stakater.com/auto: "true"`, set in `defaults/values.yaml` per the `helm` skill) restarts the pod when the Secret changes in place — without it a rotated credential sits unread until the next unrelated deploy.
-- Locally, re-run `task secrets:pull` then `direnv reload`.
+- Locally, re-run `task pull:secrets` and restart the local run.
 
 Never implement rotation as "re-run `apply` to regenerate" — that couples credential lifetime to deploy cadence.
 
@@ -302,7 +327,7 @@ Never implement rotation as "re-run `apply` to regenerate" — that couples cred
 | `helm` | A credential block is missing its `externalSecret`/`vault` sub-keys, or the mount path doesn't match |
 | `dockerfile` | A build needs a private-registry credential, or `.dockerignore` doesn't exclude `secrets/` |
 | `docker-compose` | Compose mounts a flat target, or has a literal secret in `environment:` |
-| `devbox` | The `init_hook` doesn't pull from the same Vault paths, or logins aren't guarded to stay idempotent |
+| `taskfile` | No `pull:secrets` / `generate:secrets` task, or local runs don't depend on it |
 | `terraform` | A generated secret isn't persisted back to the backend, or a value is exposed via an output |
 
 Ask as a single grouped question — not mid-task, not separately for each.

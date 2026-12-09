@@ -41,7 +41,8 @@ Invoke only the skills whose surface the diff actually changes. If none match (e
 The only criteria this skill owns — bugs that live *between* skills, so no single one catches them:
 - [ ] Values-layering order is identical across `taskfile` (`_template`), `argo-applicationset`, and `skaffold`: `values.yaml → defaults/ → <env>/ → <variant>`
 - [ ] Image tag/digest produced by CI matches what the chart and ApplicationSet consume — no drift, no `:latest`. Check *which layer* CI writes the tag into: a per-environment promotion must write `<env>/values.yaml`, never `defaults/values.yaml`, or promoting one environment silently retags every other
-- [ ] The GitOps topology is stated and consistent: either the `deploy` branch lives in this repo (`argo-applicationset`) **or** promotion pushes into a separate GitOps repo (`github-actions/cross-repo-promotion.md`) — not both, and `deploy/argo/` exists in exactly one of them
+- [ ] The GitOps topology is stated and consistent: either the ApplicationSet lives in this repo with per-env revisions — dev `main`, prod a pinned 40-char SHA (`argo-applicationset`, `github-actions/delivery.md`) — **or** promotion pushes into a separate GitOps repo (`github-actions/cross-repo-promotion.md`); not both, and `deploy/argo/` exists in exactly one of them
+- [ ] prod resolves to a digest the build produced: `prod/values.yaml` or the ApplicationSet `digests` patch carries `sha256:…`, `image.requireDigest: true` makes a missing one fail to render, and the prod `revision` contains that values change
 - [ ] `.argo/` is gitignored and nothing treats it as the deployment source — ArgoCD renders `deploy/charts/<app>` itself
 - [ ] Labels use one vocabulary: `app.kubernetes.io/*` from the chart's labels helper, with no bare-key duplicates alongside them (`tagging` owns the boundary)
 - [ ] Non-root UID is consistent across the Dockerfile (`USER`, the source of truth), docker-compose (`user:`), and the pod `securityContext` (`runAsUser`/`runAsGroup`/`fsGroup`) — e.g. distroless `65532`
@@ -60,7 +61,6 @@ If a review surfaces follow-on work, offer the matching skill:
 
 | Skill | Offer when |
 |---|---|
-| `debugging` | A subtle bug surfaced whose root cause isn't obvious |
 | `tidy` | Mechanical style drift found (indentation, quoting, trailing whitespace) |
 | `prune` | Dead code, unused values/variables, or orphaned files found |
 | `document` | Docs are missing or out of date and weren't already covered in step 2 |
